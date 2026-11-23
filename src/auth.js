@@ -95,6 +95,9 @@ export function buildAuthRouter({ Student, Section }) {
         name: null,
       }
 
+      // Shared desks have no class; show the role's own name on their dashboard.
+      if (role === 'transport') user.name = ROLE_LABELS[role]
+
       if (SECTION_ROLES.includes(role)) {
         const wantedGrade = grade === 'PU2' ? 'PU2' : grade === 'PU1' ? 'PU1' : null
         const wantedSection = String(section || '').trim().toUpperCase()
@@ -167,17 +170,60 @@ export function authorize(req, res, next) {
   const announcement = path === '/announcements' || path.startsWith('/announcements/')
 
   // Broadcast archives are read by every dashboard, inside its inbox.
-  const archives = path === '/archives'
+  // The class leader also posts their own proof photo against an archived day.
+  const archives = path === '/archives' || path.startsWith('/archives/')
+
+  // The super admin inbox shows the admin desk's read tracking for every
+  // broadcast and announcement, so it reads the same sources and sheet.
+  const superAdminTracking =
+    role === 'superadmin' && (path === '/admin/tracking' || path === '/messages/sent')
+
+  // Super admin manages the same routes as the transport desk. Only the
+  // route-management reads and writes are opened here.
+  const superAdminTransport =
+    role === 'superadmin' &&
+    (path === '/transport/routes' ||
+      path === '/transport/today' ||
+      /^\/transport\/routes\/[^/]+$/.test(path) ||
+      /^\/transport\/routes\/[^/]+\/students$/.test(path) ||
+      /^\/transport\/students\/[^/]+$/.test(path) ||
+      /^\/transport\/routes\/[^/]+\/students\/[^/]+$/.test(path))
+
+  // The teacher and class leader inboxes have the same broadcast and
+  // announcement read tracking as the admin desk.
+  const teacherTracking =
+    role === 'teacher' && (path === '/admin/tracking' || path === '/messages/sent')
+  const leaderTracking =
+    role === 'leader' && (path === '/admin/tracking' || path === '/messages/sent')
+
+  // Transport sees announcement read tracking only; broadcasts stay off that
+  // inbox.
+  const transportAnnouncementTracking =
+    role === 'transport' &&
+    path === '/admin/tracking' &&
+    req.query.kind === 'announcement'
 
   const allowed =
     (role === 'superadmin' &&
-      (path.startsWith('/superadmin/') || announcement || archives)) ||
-    (role === 'teacher' && (path.startsWith('/teacher/') || announcement || archives)) ||
+      (path.startsWith('/superadmin/') ||
+        announcement ||
+        archives ||
+        superAdminTracking ||
+        superAdminTransport)) ||
+    (role === 'teacher' &&
+      (path.startsWith('/teacher/') || announcement || archives || teacherTracking)) ||
     (role === 'transport' &&
-      (path.startsWith('/transport/') || announcement || archives)) ||
+      (path.startsWith('/transport/') ||
+        announcement ||
+        archives ||
+        transportAnnouncementTracking)) ||
     // The class leader posts the announcement photos every dashboard reads.
     (role === 'leader' &&
-      (path.startsWith('/leader/') || path === '/inbox' || announcement || archives)) ||
+      (path.startsWith('/leader/') ||
+        path === '/inbox' ||
+        announcement ||
+        archives ||
+        leaderTracking)) ||
     (role === 'gate' &&
       (path.startsWith('/gate/') ||
         announcement ||

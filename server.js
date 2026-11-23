@@ -20,6 +20,7 @@ import InboxMessage from './src/models/InboxMessage.js'
 import Announcement from './src/models/Announcement.js'
 import { buildRecordsRouter } from './src/routes.js'
 import { cloudinaryConfig } from './src/cloudinary.js'
+import { INBOX_FILE_MIME, inboxFilePath, verifyInboxFile } from './src/fileStore.js'
 import {
   buildAuthRouter,
   authorize,
@@ -90,6 +91,39 @@ app.use('/api', (req, res, next) => {
     return
   }
   next()
+})
+
+// Signed links for documents shared in the inbox. The signature stands in for
+// a bearer token so a normal download link works in a new tab.
+app.get('/api/files/inbox/:key', async (req, res) => {
+  if (!verifyInboxFile(req.params.key, req.query.exp, req.query.sig)) {
+    res.status(403).json({ error: 'This file link has expired. Open the chat again for a fresh link.' })
+    return
+  }
+  const key = req.params.key
+  const extension = key.split('.').pop()?.toLowerCase() || ''
+  let name = null
+  try {
+    const found =
+      (await InboxMessage.findOne({ fileKey: key }).select('fileName').lean()) ||
+      (await LeaderMessage.findOne({ fileKey: key }).select('fileName').lean())
+    name = found?.fileName || null
+  } catch {
+    name = null
+  }
+  const safeName = name || `document.${extension}`
+  res.setHeader('Content-Type', INBOX_FILE_MIME[extension] || 'application/octet-stream')
+  res.setHeader(
+    'Content-Disposition',
+    `${req.query.download === '1' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`
+  )
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate')
+  res.sendFile(inboxFilePath(key), (error) => {
+    if (error && !res.headersSent) {
+      res.status(404).json({ error: 'That file is no longer available.' })
+    }
+  })
 })
 
 app.use('/api/auth', buildAuthRouter({ Student, Section }))

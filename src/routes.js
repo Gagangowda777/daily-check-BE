@@ -1,7 +1,10 @@
 import express from 'express'
 import { randomUUID } from 'node:crypto'
 import { ensureDay } from './day.js'
-import { uploadImage } from './cloudinary.js'
+import { uploadAudio, uploadImage } from './cloudinary.js'
+import { inboxFileUrl, saveInboxFile } from './fileStore.js'
+import ArchivePhoto from './models/ArchivePhoto.js'
+import ClassUpload from './models/ClassUpload.js'
 import DayArchive from './models/DayArchive.js'
 import {
   DEFAULT_BUS_CUTOFF,
@@ -21,6 +24,7 @@ const DEFAULT_SETTINGS = {
   entrySubjects: [...DEFAULT_ENTRY_SUBJECTS],
   busCutoff: DEFAULT_BUS_CUTOFF,
   routeCutoffs: {},
+  routeSchedules: {},
 }
 
 const parseNcCountFromDetail = (detail) => {
@@ -43,12 +47,15 @@ async function loadSettings(Settings) {
   if (!doc) return { ...DEFAULT_SETTINGS }
 
   const cutoffs = doc.routeCutoffs
+  const schedules = doc.routeSchedules
   return {
     exitReasons: doc.exitReasons?.length ? doc.exitReasons : DEFAULT_SETTINGS.exitReasons,
     entrySubjects: doc.entrySubjects?.length ? doc.entrySubjects : DEFAULT_SETTINGS.entrySubjects,
     busCutoff: doc.busCutoff || DEFAULT_SETTINGS.busCutoff,
     routeCutoffs:
       cutoffs instanceof Map ? Object.fromEntries(cutoffs) : cutoffs || {},
+    routeSchedules:
+      schedules instanceof Map ? Object.fromEntries(schedules) : schedules || {},
   }
 }
 
@@ -72,7 +79,7 @@ const INBOX_ROLE_LABEL = {
   superadmin: 'Super Admin',
   teacher: 'Class Teacher',
   leader: 'Class Leader',
-  transport: 'Transport In-charge',
+  transport: 'Transport In-Charge',
   gate: 'Gate / Security',
 }
 
@@ -173,6 +180,44 @@ const countByStatus = (groups) =>
     groups.find((group) => group._id === status)?.count || 0,
   ]))
 
+// Documents accepted in the inbox. The extension decides the type, then the
+// uploaded bytes must carry the matching signature for binary formats.
+const DOCUMENT_TYPES = {
+  pdf: { mimes: ['application/pdf'], label: 'PDF document' },
+  doc: { mimes: ['application/msword'], label: 'Word document' },
+  docx: {
+    mimes: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    label: 'Word document',
+  },
+  xls: { mimes: ['application/vnd.ms-excel'], label: 'Excel sheet' },
+  xlsx: {
+    mimes: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    label: 'Excel sheet',
+  },
+  ppt: { mimes: ['application/vnd.ms-powerpoint'], label: 'PowerPoint' },
+  pptx: {
+    mimes: ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    label: 'PowerPoint',
+  },
+  txt: { mimes: ['text/plain'], label: 'Text file' },
+  csv: { mimes: ['text/csv', 'application/csv'], label: 'CSV file' },
+}
+
+const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+
+const startsWith = (buffer, prefix) =>
+  buffer.length >= prefix.length && buffer.subarray(0, prefix.length).equals(prefix)
+
+const documentLooksValid = (extension, bytes) => {
+  if (extension === 'pdf') return startsWith(bytes, Buffer.from('%PDF-'))
+  if (['docx', 'xlsx', 'pptx'].includes(extension)) {
+    return startsWith(bytes, Buffer.from([0x50, 0x4b, 0x03, 0x04]))
+  }
+  if (['doc', 'xls', 'ppt'].includes(extension)) return startsWith(bytes, OLE_SIGNATURE)
+  if (['txt', 'csv'].includes(extension)) return !bytes.subarray(0, 4096).includes(0)
+  return false
+}
+
 export function buildRecordsRouter({
   Student,
   DailyRecord,
@@ -204,8 +249,9 @@ export function buildRecordsRouter({
 
   const announcementOut = (doc, viewer = '') => ({
     id: String(doc._id),
+    title: doc.title || '',
     caption: doc.caption || '',
-    photoUrl: doc.photoUrl,
+    photoUrl: doc.photoUrl || null,
     author: doc.authorName,
     authorRole: doc.authorRole,
     context: doc.context || null,
@@ -223,15 +269,157 @@ export function buildRecordsRouter({
     '/archives',
     api(async (req, res) => {
       const docs = await DayArchive.find({}).sort({ date: -1 }).limit(120).lean()
+
+      // A class leader proves a purged day for their own class only: they see
+      // the archived dates, their own uploaded proof and nothing else.
+      const leader = req.user?.role === 'leader' && req.user.grade ? req.user : null
+      const proofs = new Map()
+      if (leader) {
+        const own = await ArchivePhoto.find({
+          grade: leader.grade,
+          section: leader.section,
+          date: { $in: docs.map((doc) => doc.date) },
+        }).lean()
+        for (const proof of own) proofs.set(proof.date, proof)
+      }
+
       res.json({
-        archives: docs.map((doc) => ({
-          id: String(doc._id),
+        archives: docs.map((doc) => {
+          const proof = proofs.get(doc.date) || null
+          return {
+            id: String(doc._id),
+            date: doc.date,
+            url: leader ? null : doc.url,
+            rows: doc.rows || 0,
+            counts: doc.counts || {},
+            deletedAt: doc.deletedAt || null,
+            photoUrl: proof?.photoUrl || null,
+            photoUrls: proof
+              ? (proof.photos?.length
+                  ? proof.photos.map((photo) => photo.url)
+                  : [proof.photoUrl]
+                ).filter(Boolean)
+              : [],
+            photoAt: proof ? istClock(proof.uploadedAt) : null,
+            photoBy: proof?.uploadedBy || null,
+          }
+        }),
+      })
+    })
+  )
+
+  // The class leader's own photo or screenshot for one archived day. The file
+  // goes to Cloudinary and one row per class per day is replaced on re-upload.
+  router.post(
+    '/archives/:date/photo',
+    api(async (req, res) => {
+      const user = req.user || {}
+      if (user.role !== 'leader') {
+        throw httpError(403, 'Only the class leader uploads the class proof.')
+      }
+      const date = String(req.params.date || '')
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpError(400, 'Unknown archived day.')
+      const archived = await DayArchive.findOne({ date }).lean()
+      if (!archived) throw httpError(404, 'That day is not in the broadcast archive.')
+
+      // Screenshots only: a class leader adds one or several at a time.
+      const { image, images } = req.body || {}
+      const incoming = Array.isArray(images) ? images : image ? [image] : []
+      if (incoming.length === 0) {
+        throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+      }
+      if (incoming.length > 8) throw httpError(400, 'Add up to 8 screenshots at a time.')
+
+      const label = classLabelOf(user.grade, user.section)
+      const existing = await ArchivePhoto.findOne({
+        date,
+        grade: user.grade,
+        section: user.section,
+      }).lean()
+
+      const stamp = Date.now().toString(36)
+      const added = []
+      for (const [index, entry] of incoming.entries()) {
+        const match = String(entry || '').match(
+          /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
+        )
+        if (!match) throw httpError(400, 'Choose JPG, PNG, WEBP or GIF images to upload.')
+
+        const bytes = Buffer.from(match[2], 'base64')
+        if (bytes.length > 6 * 1024 * 1024) {
+          throw httpError(413, 'One of those screenshots is too large. Choose another one.')
+        }
+        const mime =
+          match[1] === 'png'
+            ? 'image/png'
+            : match[1] === 'webp'
+              ? 'image/webp'
+              : match[1] === 'gif'
+                ? 'image/gif'
+                : 'image/jpeg'
+
+        const upload = await uploadImage(bytes, {
+          folder: 'daily-check/archive-proofs',
+          publicId: `arch-${date}-${user.grade}-${user.section}-${stamp}-${index}`,
+          mime,
+        })
+        added.push({
+          url: upload.url,
+          publicId: upload.publicId,
+          bytes: upload.bytes,
+          uploadedAt: new Date(),
+        })
+      }
+
+      // A screenshot uploaded before this list existed is kept in it too.
+      const legacy =
+        existing?.photoUrl && !(existing.photos || []).length
+          ? [
+              {
+                url: existing.photoUrl,
+                publicId: existing.photoPublicId,
+                bytes: existing.bytes || 0,
+                uploadedAt: existing.uploadedAt || new Date(),
+              },
+            ]
+          : []
+      const pushed = [...legacy, ...added]
+
+      const doc = await ArchivePhoto.findOneAndUpdate(
+        { date, grade: user.grade, section: user.section },
+        {
+          $set: {
+            label,
+            // The first screenshot stays the single link older screens read.
+            photoUrl: existing?.photoUrl || added[0].url,
+            photoPublicId: existing?.photoPublicId || added[0].publicId,
+            bytes: existing?.bytes || added[0].bytes,
+            uploadedBy: user.name || 'Class Leader',
+            uploadedByEmail: user.email || null,
+            uploadedAt: new Date(),
+          },
+          $push: { photos: { $each: pushed } },
+          $setOnInsert: { date, grade: user.grade, section: user.section },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      ).lean()
+
+      await writeAudit(
+        AuditLog,
+        added.length > 1 ? 'Archive proofs uploaded' : 'Archive proof uploaded',
+        `${label}: ${date} · ${added.length} screenshot(s)`
+      )
+
+      res.status(201).json({
+        ok: true,
+        upload: {
           date: doc.date,
-          url: doc.url,
-          rows: doc.rows || 0,
-          counts: doc.counts || {},
-          deletedAt: doc.deletedAt || null,
-        })),
+          url: doc.photoUrl,
+          urls: (doc.photos || []).map((photo) => photo.url),
+          added: added.length,
+          at: istClock(doc.uploadedAt),
+          by: doc.uploadedBy,
+        },
       })
     })
   )
@@ -256,12 +444,20 @@ export function buildRecordsRouter({
       const viewer = viewerKey(req.user)
       if (!/^[0-9a-f]{24}$/i.test(req.params.id)) throw httpError(400, 'Unknown announcement.')
 
-      const doc = await Announcement.findByIdAndUpdate(
-        req.params.id,
-        { $addToSet: { viewedBy: viewer } },
-        { new: true }
-      ).lean()
+      const doc = await Announcement.findById(req.params.id)
       if (!doc) throw httpError(404, 'That announcement is no longer available.')
+
+      doc.viewedBy = [...new Set([...(doc.viewedBy || []), viewer].filter(Boolean))]
+      // A class is tracked once, by the first person from it who opens the
+      // photo, with the moment that happened.
+      const label =
+        req.user?.grade && req.user?.section
+          ? classLabelOf(req.user.grade, req.user.section)
+          : null
+      if (label && !(doc.classViews || []).some((row) => row.label === label)) {
+        doc.classViews.push({ label, at: new Date() })
+      }
+      await doc.save()
       res.json({ ok: true, seen: true })
     })
   )
@@ -272,35 +468,49 @@ export function buildRecordsRouter({
     '/announcements',
     api(async (req, res) => {
       const role = req.user?.role
-      if (role !== 'leader') {
-        throw httpError(403, 'Only the class leader posts announcement photos.')
+      // The admin desk and the class leader both post to the shared board; the
+      // class leader then adds the class photo and description underneath the
+      // announcement the admin desk posted.
+      if (!['leader', 'admin', 'superadmin'].includes(role)) {
+        throw httpError(403, 'Only the admin desk or the class leader posts announcements.')
       }
 
-      const { image, caption = '' } = req.body || {}
-      const text = String(caption).trim()
-      if (text.length > 1000) throw httpError(400, 'Keep the announcement under 1000 characters.')
+      // The admin desk writes the title and description only; the class leader
+      // fills the photo in afterwards. A class leader's own post is still the
+      // photo announcement it always was.
+      const { image, caption = '', title = '', description = '' } = req.body || {}
+      const heading = String(title || '').trim()
+      const text = String(role === 'leader' ? caption : description).trim()
+      if (text.length > 1000) throw httpError(400, 'Keep the description under 1000 characters.')
+      if (heading.length > 140) throw httpError(400, 'Keep the title under 140 characters.')
+      if (role !== 'leader' && !heading) throw httpError(400, 'Give the announcement a title.')
 
-      const match = String(image || '').match(
-        /^data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+/=]+)$/
-      )
-      if (!match) throw httpError(400, 'Take or choose a photo to post.')
+      let upload = null
+      if (image) {
+        const match = String(image).match(
+          /^data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+/=]+)$/
+        )
+        if (!match) throw httpError(400, 'Choose a JPG, PNG or WEBP image to post.')
 
-      const bytes = Buffer.from(match[2], 'base64')
-      if (bytes.length > 6 * 1024 * 1024) {
-        throw httpError(413, 'That photo is too large. Take it again.')
+        const bytes = Buffer.from(match[2], 'base64')
+        if (bytes.length > 6 * 1024 * 1024) {
+          throw httpError(413, 'That photo is too large. Take it again.')
+        }
+
+        const mime =
+          match[1] === 'png' ? 'image/png' : match[1] === 'webp' ? 'image/webp' : 'image/jpeg'
+        upload = await uploadImage(bytes, {
+          folder: 'daily-check/announcements',
+          mime,
+        })
       }
-
-      const mime =
-        match[1] === 'png' ? 'image/png' : match[1] === 'webp' ? 'image/webp' : 'image/jpeg'
-      const upload = await uploadImage(bytes, {
-        folder: 'daily-check/announcements',
-        mime,
-      })
+      if (!upload && role === 'leader') throw httpError(400, 'Take or choose a photo to post.')
 
       const doc = await Announcement.create({
+        title: heading,
         caption: text,
-        photoUrl: upload.url,
-        photoPublicId: upload.publicId,
+        photoUrl: upload?.url || null,
+        photoPublicId: upload?.publicId || null,
         authorRole: role,
         authorName: req.user?.name || INBOX_ROLE_LABEL[role] || role,
         authorEmail: req.user?.email || null,
@@ -310,12 +520,253 @@ export function buildRecordsRouter({
         viewedBy: [viewerKey(req.user)].filter(Boolean),
       })
 
+      // The admin desk's announcement is also delivered to every class leader
+      // as an inbox message, so it shows up in their chats unread. Reading it
+      // there marks this announcement seen for that class. A leader's own
+      // photo post is not sent back to the leaders.
+      if (role !== 'leader') {
+        const classes = await Student.aggregate([
+          { $group: { _id: { grade: '$grade', section: '$section' } } },
+        ])
+        if (classes.length) {
+          await LeaderMessage.insertMany(
+            classes.map((cls) => ({
+              date: istDateOf(doc.createdAt),
+              grade: cls._id.grade,
+              section: cls._id.section,
+              title: heading || 'Announcement',
+              body:
+                text ||
+                'A new announcement is on the board. Open it to add the class picture.',
+              type: 'announcement',
+              target: 'Whole School',
+              sender: INBOX_ROLE_LABEL[role] || 'Admin / Coordinator',
+              fromRole: 'admin',
+              sentBy: req.user?.email || null,
+              announcementId: doc._id,
+              sentAt: istClock(doc.createdAt),
+            })),
+            { ordered: false }
+          )
+        }
+      }
+
       await writeAudit(
         AuditLog,
-        'Announcement photo posted',
-        `${INBOX_ROLE_LABEL[role] || role}: ${upload.url}`
+        upload ? 'Announcement photo posted' : 'Announcement posted',
+        `${INBOX_ROLE_LABEL[role] || role}: ${heading || upload?.url || 'announcement'}`
       )
       res.status(201).json({ announcement: announcementOut(doc.toObject(), viewerKey(req.user)) })
+    })
+  )
+
+  // ---- announcement and broadcast tracking ------------------------------
+  // One sheet for the admin desk: every class on the roster, whether it opened
+  // the chosen message, when it did, and the photo that class uploaded.
+  const IST_OFFSET = '+05:30'
+  const istDateOf = (value) =>
+    value ? new Date(value).toLocaleDateString('en-CA', { timeZone: IST }) : ''
+  const clockOnly = (value) => {
+    if (!value) return null
+    const [hours, minutes] = String(value).split(':')
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
+  }
+
+  router.get(
+    '/admin/tracking',
+    api(async (req, res) => {
+      const kind = req.query.kind === 'announcement' ? 'announcement' : 'broadcast'
+      const wantedId = String(req.query.id || '').trim()
+      if (!wantedId) throw httpError(400, 'Pick a message to track.')
+
+      let title = ''
+      let date = ''
+      let sentAt = ''
+      let target = 'Whole School'
+      let id = wantedId
+
+      // A class that was addressed by the message, and the moment its leader
+      // opened it.
+      const addressed = new Set() // "PU1:A"
+      const views = new Map() // "11A" -> { date, time, by }
+      const uploadsByClass = new Map() // "11A" -> { url, at, by }
+      // A class leader's own photo announcement carries its picture; it is
+      // proof for that announcement only.
+      let ownPhoto = null
+
+      if (kind === 'broadcast') {
+        // Batch ids group one send across sections; rows written before batch
+        // ids fall back to the date, clock, subject and audience.
+        const composite = {
+          date: String(req.query.date || ''),
+          sentAt: String(req.query.sentAt || ''),
+          title: String(req.query.title || ''),
+          target: String(req.query.target || ''),
+        }
+        const filter = composite.date
+          ? { $or: [{ batchId: wantedId }, composite] }
+          : { batchId: wantedId }
+        const docs = await LeaderMessage.find(filter).lean()
+        if (docs.length === 0) throw httpError(404, 'That broadcast is not on record.')
+
+        const head = docs[0]
+        title = head.title
+        date = head.date || ''
+        sentAt = head.sentAt || ''
+        target = head.target || 'Whole School'
+        id = head.batchId || wantedId
+
+        for (const doc of docs) {
+          addressed.add(`${doc.grade}:${doc.section}`)
+          const read = doc.seenAt || doc.acknowledgedAt
+          if (!read) continue
+          // New rows carry the exact moment of the view; older ones only kept
+          // a clock, so the message day stands in for the date.
+          const stamp = doc.seenStamp ? new Date(doc.seenStamp) : null
+          views.set(classLabelOf(doc.grade, doc.section), {
+            date: stamp ? istDateOf(stamp) : doc.seenOn || date,
+            time: stamp ? istClockSeconds(stamp) : clockOnly(read),
+            by: doc.seenBy || doc.acknowledgedBy || 'Class leader',
+            email: doc.seenByEmail || null,
+          })
+        }
+
+        // Pictures each class uploaded for this announcement.
+        const uploads = await ClassUpload.find(
+          head.batchId
+            ? { batchId: head.batchId }
+            : { messageId: { $in: docs.map((doc) => doc._id) } }
+        ).lean()
+        for (const upload of uploads) {
+          uploadsByClass.set(upload.label, {
+            url: upload.photoUrl,
+            urls: (upload.photos?.length
+              ? upload.photos.map((photo) => photo.url)
+              : [upload.photoUrl]
+            ).filter(Boolean),
+            at: istClock(upload.uploadedAt),
+            by: upload.uploadedBy || null,
+            note: upload.note || '',
+          })
+        }
+      } else {
+        if (!/^[0-9a-f]{24}$/i.test(wantedId)) throw httpError(400, 'Pick an announcement to track.')
+        const doc = await Announcement.findById(wantedId).lean()
+        if (!doc) throw httpError(404, 'That announcement is no longer available.')
+
+        title = doc.title || doc.caption || 'Announcement'
+        date = istDateOf(doc.createdAt)
+        sentAt = istClock(doc.createdAt)
+        id = String(doc._id)
+
+        // Proof photos a class uploaded for this exact announcement.
+        const uploads = await ClassUpload.find({
+          messageId: doc._id,
+          kind: 'picture',
+        }).lean()
+        for (const upload of uploads) {
+          uploadsByClass.set(upload.label, {
+            url: upload.photoUrl,
+            urls: (upload.photos?.length
+              ? upload.photos.map((photo) => photo.url)
+              : [upload.photoUrl]
+            ).filter(Boolean),
+            at: istClock(upload.uploadedAt),
+            by: upload.uploadedBy || null,
+            note: upload.note || '',
+          })
+        }
+
+        const contextLabel = String(doc.context || '').split('·')[0].trim()
+        if (doc.photoUrl && /^1[12][A-Z]{1,2}$/.test(contextLabel)) {
+          ownPhoto = {
+            label: contextLabel,
+            url: doc.photoUrl,
+            urls: [doc.photoUrl],
+            at: istClock(doc.createdAt),
+            by: null,
+            note: '',
+          }
+        }
+
+        for (const view of doc.classViews || []) {
+          if (!view?.label) continue
+          views.set(String(view.label), {
+            date: view.at ? istDateOf(view.at) : null,
+            time: view.at ? istClock(view.at) : null,
+            by: null,
+          })
+        }
+      }
+
+      // The class leader on record is the first student by roll number, the
+      // same rule the leader sign-in uses.
+      const grouped = await Student.aggregate([
+        { $sort: { rollNo: 1 } },
+        {
+          $group: {
+            _id: { grade: '$grade', section: '$section' },
+            leader: { $first: '$name' },
+          },
+        },
+        { $sort: { '_id.grade': 1, '_id.section': 1 } },
+      ])
+
+      const rows = grouped.map((row, index) => {
+        const label = classLabelOf(row._id.grade, row._id.section)
+        const targeted = kind === 'announcement' || addressed.has(`${row._id.grade}:${row._id.section}`)
+        const view = views.get(label) || null
+        // A message's proof is only the file uploaded against that message.
+        // The daily announcement photos are the announcement board's own
+        // entries, not proof for a broadcast or an announcement message.
+        const photo =
+          uploadsByClass.get(label) ||
+          (kind === 'announcement' && ownPhoto?.label === label ? ownPhoto : null) ||
+          null
+        return {
+          sno: index + 1,
+          label,
+          grade: row._id.grade,
+          section: row._id.section,
+          leader: row.leader || '',
+          status: !targeted ? 'not-sent' : view ? 'viewed' : 'pending',
+          viewedDate: view?.date || null,
+          viewedTime: view?.time || null,
+          viewedBy: view?.by || null,
+          photoUrl: photo?.url || null,
+          photoUrls: photo?.urls || (photo?.url ? [photo.url] : []),
+          photoAt: photo?.at || null,
+          photoBy: photo?.by || null,
+          photoNote: photo?.note || null,
+        }
+      })
+
+      // A class leader only ever reads their own class's row; the admin desk,
+      // the super admin and the class teacher read the whole sheet.
+      const scoped =
+        req.user?.role === 'leader' && req.user.grade
+          ? rows.filter(
+              (row) => row.grade === req.user.grade && row.section === req.user.section
+            )
+          : rows
+      const view = scoped.map((row, index) => ({ ...row, sno: index + 1 }))
+
+      res.json({
+        kind,
+        id,
+        title,
+        date,
+        sentAt,
+        target,
+        summary: {
+          total: view.length,
+          viewed: view.filter((row) => row.status === 'viewed').length,
+          pending: view.filter((row) => row.status === 'pending').length,
+          notSent: view.filter((row) => row.status === 'not-sent').length,
+          photos: view.filter((row) => row.photoUrl).length,
+        },
+        rows: view,
+      })
     })
   )
 
@@ -349,7 +800,6 @@ export function buildRecordsRouter({
       // Past days are complete, so every clock window has already elapsed.
       const clock = isToday ? clockNow() : 24 * 60
       const settings = await loadSettings(Settings)
-      const cutoffMin = toMinutes(settings.busCutoff)
 
       const sectionFilter = {}
       if (match.grade) sectionFilter.grade = match.grade
@@ -401,11 +851,12 @@ export function buildRecordsRouter({
       // stored BusLog.late/affectedStudents are only the last computed values.
       const busLateMap = new Map(busLateGroups.map((group) => [group._id, group.count]))
       const routeRiderMap = new Map(routeRiderGroups.map((group) => [group._id, group.count]))
-      // Late status follows the live 8:20 cut-off (or a transport override), so
-      // the KPI card cannot drift from the transport screen.
+      // Late status follows the route's live cut-off (or a transport override),
+      // so the KPI card cannot drift from the transport screen.
       const effectiveLate = (route) => {
         if (route.overrideLate === true || route.overrideLate === false) return route.overrideLate
         const arrival = toMinutes(route.arrivalTime)
+        const cutoffMin = toMinutes(settings.routeCutoffs?.[route.route] || settings.busCutoff)
         return arrival !== null && arrival > cutoffMin
       }
       const hasOverride = (route) => route.overrideLate === true || route.overrideLate === false
@@ -1097,6 +1548,9 @@ export function buildRecordsRouter({
       const filter = account
         ? { $or: [{ sentBy: account }, { sentBy: null }, { sentBy: { $exists: false } }] }
         : {}
+      // Announcements reach the leaders as inbox rows; they are tracked on the
+      // announcement sheet, not in this broadcast outbox.
+      filter.announcementId = null
       if (day) filter.date = day
       if (titleQuery) filter.title = { $regex: escapeRegex(titleQuery), $options: 'i' }
 
@@ -1195,7 +1649,9 @@ export function buildRecordsRouter({
         .sort((a, b) => stamp(b).localeCompare(stamp(a)))
 
       const DEFAULT_VISIBLE = 5
-      const pool = lookingUp ? newestFirst.slice(0, 200) : newestFirst.slice(0, DEFAULT_VISIBLE)
+      const asked = Number.parseInt(String(req.query.limit || ''), 10)
+      const cap = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 100) : DEFAULT_VISIBLE
+      const pool = lookingUp ? newestFirst.slice(0, 200) : newestFirst.slice(0, cap)
       const messages = sortOldest ? [...pool].reverse() : pool
 
       res.json({
@@ -1218,6 +1674,18 @@ export function buildRecordsRouter({
     fromName: doc.fromName || 'Daily Check',
     fromRole: doc.fromRole || 'admin',
     fromContext: doc.fromContext || null,
+    toAll: Boolean(doc.toAll),
+    audioUrl: doc.audioUrl || null,
+    audioDuration: doc.audioDuration || null,
+    attachmentUrl: doc.attachmentUrl || null,
+    attachmentName: doc.attachmentName || null,
+    attachmentDuration: doc.attachmentDuration || null,
+    imageUrl: doc.imageUrl || null,
+    imageName: doc.imageName || null,
+    fileUrl: doc.fileKey ? inboxFileUrl(doc.fileKey) : null,
+    fileName: doc.fileName || null,
+    fileMime: doc.fileMime || null,
+    fileSize: doc.fileSize || null,
     sentAt: doc.sentAt,
     sentAtIst: istClock(doc.createdAt),
     readAt: doc.readAt || null,
@@ -1263,25 +1731,40 @@ export function buildRecordsRouter({
         .sort({ createdAt: -1 })
         .lean()
 
-      // A teacher only sees section-scoped rows for their own section; shared
-      // broadcast rows carry no section and reach everyone.
-      const visible = direct.filter(
-        (doc) =>
-          role !== 'teacher' ||
-          !doc.grade ||
-          (doc.grade === user.grade && doc.section === user.section)
-      )
+      // Class-scoped rows only reach their own section. Group messages carry
+      // no section and reach every member of that group.
+      const visible = direct.filter((doc) => {
+        if (doc.toAll) return true
+        if ((role === 'teacher' || role === 'leader') && doc.grade) {
+          return doc.grade === user.grade && doc.section === user.section
+        }
+        return true
+      })
+
+      // Two leaders share a role, so "mine" cannot come from the role alone or
+      // another class leader's message would look like the viewer's own. Section
+      // roles are identified by their class context; the shared desks by email.
+      const ownMessage = (doc) => {
+        if (doc.fromRole !== role) return false
+        if ((role === 'teacher' || role === 'leader') && doc.fromContext) {
+          return doc.fromContext === senderContext(user)
+        }
+        return doc.fromEmail ? doc.fromEmail === user.email : true
+      }
 
       // A chat shows both sides of today's conversation: what arrived and what
-      // this role sent. Sending is never counted as unread for the sender.
+      // this role sent. Sending is never counted as unread for the sender, and
+      // only this account's own sends are added back as outgoing bubbles.
       const sent = await InboxMessage.find({ ...scope, fromRole: role }).lean()
       const byId = new Map(visible.map((doc) => [String(doc._id), doc]))
-      for (const doc of sent) if (!byId.has(String(doc._id))) byId.set(String(doc._id), doc)
+      for (const doc of sent) {
+        if (ownMessage(doc) && !byId.has(String(doc._id))) byId.set(String(doc._id), doc)
+      }
 
-      let unread = visible.filter((doc) => !doc.readAt && doc.fromRole !== role).length
+      let unread = visible.filter((doc) => !doc.readAt && !ownMessage(doc)).length
       let items = [...byId.values()].map((doc) => ({
         ...inboxRow(doc),
-        mine: doc.fromRole === role,
+        mine: ownMessage(doc),
         toRole: doc.toRole,
       }))
 
@@ -1345,6 +1828,17 @@ export function buildRecordsRouter({
             kind: 'leader',
             title: message.title,
             body: message.body || message.title,
+            audioUrl: message.audioUrl || null,
+            audioDuration: message.audioDuration || null,
+            attachmentUrl: message.attachmentUrl || null,
+            attachmentName: message.attachmentName || null,
+            attachmentDuration: message.attachmentDuration || null,
+            imageUrl: message.imageUrl || null,
+            imageName: message.imageName || null,
+            fileUrl: message.fileKey ? inboxFileUrl(message.fileKey) : null,
+            fileName: message.fileName || null,
+            fileMime: message.fileMime || null,
+            fileSize: message.fileSize || null,
             fromName: message.sender || user.name || 'Class Teacher',
             fromRole: 'teacher',
             toRole: 'LEADER',
@@ -1373,9 +1867,31 @@ export function buildRecordsRouter({
             .lean(),
         ])
         const classTeacher = sectionDoc?.teacher || null
+        // The class picture, if this leader has already uploaded one, rides
+        // along with the announcement so the bubble can show its status.
+        // The class picture for an announcement is stored against the
+        // announcement itself, so those rows are looked up too.
+        const announcementIds = leaderDocs
+          .map((message) => message.announcementId)
+          .filter(Boolean)
+        const uploads = await ClassUpload.find({
+          messageId: {
+            $in: [...leaderDocs.map((message) => message._id), ...announcementIds],
+          },
+          grade: user.grade,
+          section: user.section,
+        }).lean()
+        const uploadByMessage = new Map(
+          uploads.map((upload) => [String(upload.messageId), upload])
+        )
         items = [
           ...items,
           ...leaderDocs.map((message) => {
+            const upload =
+              uploadByMessage.get(String(message._id)) ||
+              (message.announcementId
+                ? uploadByMessage.get(String(message.announcementId)) || null
+                : null)
             // Older rows predate fromRole, so the section's class teacher is
             // used as the second signal for who sent the message.
             const fromTeacher =
@@ -1386,6 +1902,17 @@ export function buildRecordsRouter({
               kind: 'leader',
               title: message.title,
               body: message.body || message.title,
+              audioUrl: message.audioUrl || null,
+              audioDuration: message.audioDuration || null,
+              attachmentUrl: message.attachmentUrl || null,
+              attachmentName: message.attachmentName || null,
+              attachmentDuration: message.attachmentDuration || null,
+              imageUrl: message.imageUrl || null,
+              imageName: message.imageName || null,
+              fileUrl: message.fileKey ? inboxFileUrl(message.fileKey) : null,
+              fileName: message.fileName || null,
+              fileMime: message.fileMime || null,
+              fileSize: message.fileSize || null,
               fromName: message.sender || 'Admin / Coordinator',
               fromRole: fromTeacher ? 'teacher' : 'admin',
               toRole: null,
@@ -1397,6 +1924,15 @@ export function buildRecordsRouter({
               readAt: message.seenAt || message.acknowledgedAt || null,
               readBy: message.seenBy || message.acknowledgedBy || null,
               at: message.createdAt ? new Date(message.createdAt).toISOString() : null,
+              type: message.type,
+              typeLabel: MESSAGE_TYPES[message.type] || message.type,
+              announcementId: message.announcementId
+                ? String(message.announcementId)
+                : null,
+              uploadUrl: upload?.photoUrl || null,
+              uploadAt: upload ? istClock(upload.uploadedAt) : null,
+              uploadBy: upload?.uploadedBy || null,
+              uploadKind: upload?.kind || null,
               mine: false,
             }
           }),
@@ -1433,7 +1969,8 @@ export function buildRecordsRouter({
         })
         const otherSection =
           doc?.grade &&
-          role === 'teacher' &&
+          !doc.toAll &&
+          (role === 'teacher' || role === 'leader') &&
           (doc.grade !== user.grade || doc.section !== user.section)
         if (!doc || otherSection) throw httpError(404, 'That message is not in your inbox.')
         if (!doc.readAt) {
@@ -1471,10 +2008,27 @@ export function buildRecordsRouter({
           section: user.section,
         })
         if (!doc) throw httpError(404, 'That message is not in your inbox.')
+        // The first open is the viewing record: a clock, the IST date and the
+        // exact moment, so the admin can see when this class read it. A second
+        // open never rewrites the first view.
         if (!doc.seenAt) {
-          doc.seenAt = istClockSeconds()
+          const openedAt = new Date()
+          doc.seenAt = istClockSeconds(openedAt)
+          doc.seenOn = openedAt.toLocaleDateString('en-CA', { timeZone: IST })
+          doc.seenStamp = openedAt
           doc.seenBy = user.name || 'Class Leader'
+          doc.seenByEmail = user.email || null
           await doc.save()
+        }
+        // An announcement message doubles as the announcement's read record:
+        // opening it marks the class as having viewed the announcement, which
+        // is what the admin and super admin sheets count.
+        if (doc.announcementId) {
+          const label = classLabelOf(user.grade, user.section)
+          await Announcement.updateOne(
+            { _id: doc.announcementId, 'classViews.label': { $ne: label } },
+            { $push: { classViews: { label, at: new Date() } } }
+          )
         }
         res.json({
           ok: true,
@@ -1501,14 +2055,175 @@ export function buildRecordsRouter({
       const body = String(req.body?.body || '').trim()
       // Body can be formatted, so check the visible text, not the markup.
       const plainBody = body.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').trim()
-      if (body.length < 3 || plainBody.length < 3) {
+
+      // A voice message carries a recorded clip instead of typed text. The clip
+      // is a real base64 audio payload from the browser's MediaRecorder.
+      const voice = req.body?.audio || null
+      const file = req.body?.attachment || null
+      const photo = req.body?.image || null
+      const doc = req.body?.document || null
+      if ([voice, file, photo, doc].filter(Boolean).length > 1) {
+        throw httpError(400, 'Send one attachment per message.')
+      }
+      let audioUrl = null
+      let audioDuration = null
+      if (voice) {
+        const match = /^data:(audio\/(?:webm|ogg|mp4|mpeg|wav));base64,([A-Za-z0-9+/=\s]+)$/.exec(
+          String(voice.dataUrl || '')
+        )
+        if (!match) throw httpError(400, 'That recording could not be read. Record it again.')
+        const bytes = Buffer.from(match[2].replace(/\s/g, ''), 'base64')
+        const seconds = Math.round(Number(voice.duration))
+        if (!bytes.length) throw httpError(400, 'That recording is empty. Record it again.')
+        if (bytes.length > 6 * 1024 * 1024) {
+          throw httpError(400, 'That recording is too long. Keep voice messages under 5 minutes.')
+        }
+        if (!Number.isFinite(seconds) || seconds < 1 || seconds > 300) {
+          throw httpError(400, 'Keep voice messages between 1 second and 5 minutes.')
+        }
+        const upload = await uploadAudio(bytes, {
+          folder: 'daily-check/voice',
+          mime: match[1],
+          publicId: `voice-${randomUUID()}`,
+        })
+        audioUrl = upload.url
+        audioDuration = seconds
+      }
+
+      // An audio file from the device travels separately from a recording: it
+      // keeps its own name and length and is stored in its own folder.
+      let attachmentUrl = null
+      let attachmentName = null
+      let attachmentDuration = null
+      if (file) {
+        const match =
+          /^data:(audio\/(?:mpeg|mp3|wav|x-wav|mp4|x-m4a|aac|ogg|webm|flac));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+            String(file.dataUrl || '')
+          )
+        if (!match) {
+          throw httpError(
+            400,
+            'That audio file is not supported. Use MP3, WAV, M4A, AAC, OGG, WEBM or FLAC.'
+          )
+        }
+        const bytes = Buffer.from(match[2].replace(/\s/g, ''), 'base64')
+        if (!bytes.length) throw httpError(400, 'That audio file is empty. Choose another one.')
+        if (bytes.length > 5 * 1024 * 1024) {
+          throw httpError(400, 'That audio file is larger than 5 MB. Choose a smaller file.')
+        }
+        const name = String(file.name || '').trim().slice(0, 120) || 'Audio file'
+        const seconds = Number(file.duration)
+        if (Number.isFinite(seconds) && seconds > 0 && seconds > 1800) {
+          throw httpError(400, 'Keep audio files under 30 minutes.')
+        }
+        const upload = await uploadAudio(bytes, {
+          folder: 'daily-check/audio-files',
+          mime: match[1].toLowerCase(),
+          publicId: `file-${randomUUID()}`,
+        })
+        attachmentUrl = upload.url
+        attachmentName = name
+        attachmentDuration =
+          Number.isFinite(seconds) && seconds > 0
+            ? Math.round(seconds)
+            : upload.duration
+              ? Math.round(upload.duration)
+              : null
+      }
+
+      // A photo chosen from the device is uploaded as a normal image and its
+      // URL is what every recipient's bubble opens.
+      let imageUrl = null
+      let imageName = null
+      if (photo) {
+        const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+          String(photo.dataUrl || '')
+        )
+        if (!match) {
+          throw httpError(400, 'That image is not supported. Use a JPG, PNG or WEBP image.')
+        }
+        const bytes = Buffer.from(match[2].replace(/\s/g, ''), 'base64')
+        if (!bytes.length) throw httpError(400, 'That image is empty. Choose another one.')
+        if (bytes.length > 4 * 1024 * 1024) {
+          throw httpError(400, 'That image is larger than 4 MB. Choose a smaller image.')
+        }
+        const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase()
+        const upload = await uploadImage(bytes, {
+          folder: 'daily-check/inbox-images',
+          mime,
+          publicId: `chat-${randomUUID()}`,
+        })
+        imageUrl = upload.url
+        imageName = String(photo.name || '').trim().slice(0, 120) || 'Image'
+      }
+
+      // A document is validated by extension, declared mime and its own magic
+      // bytes before it is uploaded as a raw file. The database keeps only the
+      // resulting URL and metadata.
+      let fileKey = null
+      let fileName = null
+      let fileMime = null
+      let fileSize = null
+      if (doc) {
+        const match = /^data:([^;,]*);base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+          String(doc.dataUrl || '')
+        )
+        if (!match) throw httpError(400, 'That file could not be read. Choose it again.')
+        const bytes = Buffer.from(match[2].replace(/\s/g, ''), 'base64')
+        const cleanName = String(doc.name || '')
+          .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120)
+        const extension = cleanName.split('.').pop()?.toLowerCase() || ''
+        const spec = DOCUMENT_TYPES[extension]
+        if (!cleanName || !spec) {
+          throw httpError(
+            400,
+            'That file type is not supported. Use PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT or CSV.'
+          )
+        }
+        if (!bytes.length) throw httpError(400, 'That file is empty. Choose another one.')
+        if (bytes.length > 5 * 1024 * 1024) {
+          throw httpError(400, 'That file is larger than 5 MB. Choose a smaller file.')
+        }
+        const declaredMime = String(match[1] || '').toLowerCase()
+        const mimeOk =
+          !declaredMime ||
+          declaredMime === 'application/octet-stream' ||
+          spec.mimes.includes(declaredMime)
+        if (!mimeOk) {
+          throw httpError(400, 'That file does not match its type. Choose a valid document.')
+        }
+        if (!documentLooksValid(extension, bytes)) {
+          throw httpError(
+            400,
+            `That file does not look like a valid ${spec.label}. Choose another file.`
+          )
+        }
+        fileKey = await saveInboxFile(bytes, extension)
+        fileName = cleanName
+        fileMime = spec.mimes[0]
+        fileSize = bytes.length
+      }
+
+      if (
+        !audioUrl &&
+        !attachmentUrl &&
+        !imageUrl &&
+        !fileKey &&
+        (body.length < 3 || plainBody.length < 3)
+      ) {
         throw httpError(400, 'Write the message you want to send.')
       }
       if (body.length > 1000) throw httpError(400, 'Keep the message under 1000 characters.')
 
       const fromName = user.name || INBOX_ROLE_LABEL[role] || 'Daily Check'
       const title = (
-        String(req.body?.title || '').trim() || `Message from ${fromName}`
+        String(req.body?.title || '').trim() ||
+        (audioUrl
+          ? 'Voice message'
+          : attachmentName || imageName || fileName || `Message from ${fromName}`)
       ).slice(0, 120)
       const day = req.body?.date || todayIso()
       const sentAt = istClock()
@@ -1536,6 +2251,17 @@ export function buildRecordsRouter({
           sender: fromName,
           sentBy: user.email || null,
           body,
+          audioUrl,
+          audioDuration,
+          attachmentUrl,
+          attachmentName,
+          attachmentDuration,
+          imageUrl,
+          imageName,
+          fileKey,
+          fileName,
+          fileMime,
+          fileSize,
           sentAt,
           acknowledgedAt: null,
         })
@@ -1555,8 +2281,24 @@ export function buildRecordsRouter({
           fromEmail: user.email || null,
           fromContext: context,
           toRole,
-          grade: ['TEACHER', 'LEADER'].includes(toRole) ? user.grade : null,
-          section: ['TEACHER', 'LEADER'].includes(toRole) ? user.section : null,
+          toAll: to === 'ALL',
+          audioUrl,
+          audioDuration,
+          attachmentUrl,
+          attachmentName,
+          attachmentDuration,
+          imageUrl,
+          imageName,
+          fileKey,
+          fileName,
+          fileMime,
+          fileSize,
+          // A group message belongs to the whole group, not to the sender's
+          // section, so every member can see it.
+          grade:
+            to === 'ALL' ? null : ['TEACHER', 'LEADER'].includes(toRole) ? user.grade : null,
+          section:
+            to === 'ALL' ? null : ['TEACHER', 'LEADER'].includes(toRole) ? user.section : null,
           sentAt,
           readAt: null,
         }))
@@ -1755,6 +2497,263 @@ export function buildRecordsRouter({
     })
   )
 
+  // The class picture a leader uploads once the announcement is open. The
+  // file goes to Cloudinary like every other photo; the row links it to the
+  // announcement and the class so the admin tracking sheet can open it.
+  // A leader's proof of receipt for one message: a class picture for an
+  // announcement, a screenshot for a broadcast. Both reuse the Cloudinary
+  // upload helper and keep one row per message per class, so a re-upload
+  // replaces that class's own file.
+  const classUploadRoute = ({ type, kind, folder, prefix, noun, audit }) =>
+    api(async (req, res) => {
+      const user = req.user || {}
+      if (user.role !== 'leader') {
+        throw httpError(403, `Only the class leader uploads the ${noun}.`)
+      }
+      if (!/^[0-9a-f]{24}$/i.test(req.params.id)) throw httpError(400, 'Unknown message.')
+
+      const message = await LeaderMessage.findOne({
+        _id: req.params.id,
+        grade: user.grade,
+        section: user.section,
+      }).lean()
+      if (!message) throw httpError(404, 'That message is not in your inbox.')
+      if (message.type !== type) {
+        throw httpError(400, `Only ${type === 'announcement' ? 'an' : 'a'} ${type} takes a ${noun}.`)
+      }
+      if (!message.seenAt && !message.acknowledgedAt) {
+        throw httpError(400, `Open the ${type} before uploading the ${noun}.`)
+      }
+
+      const { image } = req.body || {}
+      const match = String(image || '').match(
+        /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
+      )
+      if (!match) throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+
+      const bytes = Buffer.from(match[2], 'base64')
+      if (bytes.length > 6 * 1024 * 1024) {
+        throw httpError(413, 'That image is too large. Choose another one.')
+      }
+      const mime =
+        match[1] === 'png'
+          ? 'image/png'
+          : match[1] === 'webp'
+            ? 'image/webp'
+            : match[1] === 'gif'
+              ? 'image/gif'
+              : 'image/jpeg'
+
+      const label = classLabelOf(user.grade, user.section)
+      const upload = await uploadImage(bytes, {
+        folder,
+        publicId: `${prefix}-${message._id}-${user.grade}-${user.section}`,
+        mime,
+        overwrite: true,
+      })
+
+      const doc = await ClassUpload.findOneAndUpdate(
+        { messageId: message._id, grade: user.grade, section: user.section },
+        {
+          $set: {
+            date: message.date,
+            batchId: message.batchId || null,
+            title: message.title,
+            kind,
+            label,
+            photoUrl: upload.url,
+            photoPublicId: upload.publicId,
+            bytes: upload.bytes,
+            uploadedBy: user.name || 'Class Leader',
+            uploadedByEmail: user.email || null,
+            uploadedAt: new Date(),
+          },
+          $setOnInsert: {
+            messageId: message._id,
+            grade: user.grade,
+            section: user.section,
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      ).lean()
+
+      await writeAudit(AuditLog, audit, `${label}: ${message.title} · ${upload.url}`)
+
+      res.status(201).json({
+        ok: true,
+        upload: {
+          url: doc.photoUrl,
+          at: istClock(doc.uploadedAt),
+          by: doc.uploadedBy,
+          date: doc.date,
+          kind: doc.kind,
+        },
+      })
+    })
+
+  router.post(
+    '/leader/announcements/:id/picture',
+    classUploadRoute({
+      type: 'announcement',
+      kind: 'picture',
+      folder: 'daily-check/class-pictures',
+      prefix: 'class',
+      noun: 'class picture',
+      audit: 'Class picture uploaded',
+    })
+  )
+
+  router.post(
+    '/leader/messages/:id/screenshot',
+    classUploadRoute({
+      type: 'broadcast',
+      kind: 'screenshot',
+      folder: 'daily-check/class-screenshots',
+      prefix: 'shot',
+      noun: 'screenshot',
+      audit: 'Class screenshot uploaded',
+    })
+  )
+
+  // A class leader's proof photo for an announcement on the shared board.
+  // The upload is tied to that announcement, so the tracking sheet shows it
+  // only for the announcement it belongs to.
+  router.post(
+    '/leader/announcements/:id/class-photo',
+    api(async (req, res) => {
+      const user = req.user || {}
+      if (user.role !== 'leader') {
+        throw httpError(403, 'Only the class leader uploads the class photo.')
+      }
+      if (!/^[0-9a-f]{24}$/i.test(req.params.id)) throw httpError(400, 'Unknown announcement.')
+
+      const announcement = await Announcement.findById(req.params.id).lean()
+      if (!announcement) throw httpError(404, 'That announcement is no longer available.')
+
+      const { image, images, note } = req.body || {}
+      const text = String(note ?? '').trim()
+      if (text.length > 500) throw httpError(400, 'Keep the description under 500 characters.')
+
+      const label = classLabelOf(user.grade, user.section)
+      const existing = await ClassUpload.findOne({
+        messageId: announcement._id,
+        grade: user.grade,
+        section: user.section,
+      }).lean()
+
+      // A class leader sends one or several photos for the same announcement;
+      // each one is uploaded separately and added to the class's list.
+      const incoming = Array.isArray(images) ? images : image ? [image] : []
+      if (incoming.length > 8) {
+        throw httpError(400, 'Add up to 8 photos at a time.')
+      }
+
+      const stamp = Date.now().toString(36)
+      const added = []
+      for (const [index, entry] of incoming.entries()) {
+        const match = String(entry || '').match(
+          /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
+        )
+        if (!match) throw httpError(400, 'Choose JPG, PNG, WEBP or GIF images to upload.')
+
+        const bytes = Buffer.from(match[2], 'base64')
+        if (bytes.length > 6 * 1024 * 1024) {
+          throw httpError(413, 'One of those photos is too large. Choose another one.')
+        }
+        const mime =
+          match[1] === 'png'
+            ? 'image/png'
+            : match[1] === 'webp'
+              ? 'image/webp'
+              : match[1] === 'gif'
+                ? 'image/gif'
+                : 'image/jpeg'
+
+        const upload = await uploadImage(bytes, {
+          folder: 'daily-check/class-pictures',
+          publicId: `ann-${announcement._id}-${user.grade}-${user.section}-${stamp}-${index}`,
+          mime,
+        })
+        added.push({
+          url: upload.url,
+          publicId: upload.publicId,
+          bytes: upload.bytes,
+          uploadedAt: new Date(),
+        })
+      }
+
+      if (added.length === 0 && !existing) {
+        throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+      }
+
+      // A photo uploaded before this class sent more than one lives only on the
+      // single link; add it to the list first so nothing disappears from view.
+      const legacy =
+        existing?.photoUrl && !(existing.photos || []).length
+          ? [
+              {
+                url: existing.photoUrl,
+                publicId: existing.photoPublicId,
+                bytes: existing.bytes || 0,
+                uploadedAt: existing.uploadedAt || new Date(),
+              },
+            ]
+          : []
+      const pushed = [...legacy, ...added]
+
+      const doc = await ClassUpload.findOneAndUpdate(
+        { messageId: announcement._id, grade: user.grade, section: user.section },
+        {
+          $set: {
+            date: istDateOf(announcement.createdAt),
+            batchId: null,
+            title: announcement.caption || 'Announcement photo',
+            kind: 'picture',
+            label,
+            note: text,
+            // The first photo stays the single link older screens read.
+            ...(added.length
+              ? {
+                  photoUrl: existing?.photoUrl || added[0].url,
+                  photoPublicId: existing?.photoPublicId || added[0].publicId,
+                  bytes: existing?.bytes || added[0].bytes,
+                }
+              : null),
+            uploadedBy: user.name || 'Class Leader',
+            uploadedByEmail: user.email || null,
+            uploadedAt: new Date(),
+          },
+          ...(pushed.length ? { $push: { photos: { $each: pushed } } } : null),
+          $setOnInsert: {
+            messageId: announcement._id,
+            grade: user.grade,
+            section: user.section,
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      ).lean()
+
+      await writeAudit(
+        AuditLog,
+        added.length > 1 ? 'Announcement class photos uploaded' : 'Announcement class photo uploaded',
+        `${label}: ${announcement.caption || 'Announcement photo'} · ${added.length || 0} photo(s)`
+      )
+
+      res.status(201).json({
+        ok: true,
+        upload: {
+          url: doc.photoUrl,
+          urls: (doc.photos || []).map((photo) => photo.url),
+          added: added.length,
+          at: istClock(doc.uploadedAt),
+          by: doc.uploadedBy,
+          note: doc.note || '',
+          date: doc.date,
+        },
+      })
+    })
+  )
+
   // ---- class leader workspace -------------------------------------------
 
   const leaderName = async (grade, section) => {
@@ -1764,10 +2763,12 @@ export function buildRecordsRouter({
 
   const busTiming = (busRoutes, settings) => {
     const busByRoute = new Map(busRoutes.map((route) => [route.route, route]))
-    const cutoff = toMinutes(settings.busCutoff) || toMinutes('08:20')
     return (record) => {
       const bus = busByRoute.get(record.busRoute)
       const arrival = toMinutes(bus?.arrivalTime)
+      const cutoff = toMinutes(
+        settings.routeCutoffs?.[record.busRoute] || settings.busCutoff || DEFAULT_BUS_CUTOFF
+      )
       return {
         rollNo: record.rollNo,
         name: record.name,
@@ -1818,15 +2819,17 @@ export function buildRecordsRouter({
       const attendance = { present: 0, late: 0, absent: 0 }
       for (const record of records) attendance[record.attendance] += 1
 
-      // Derive lateness from the bus arrival against today's cut-off so every
-      // dashboard agrees with transport, even after the cut-off is changed.
-      const cutoffMin = toMinutes(settings.busCutoff)
+      // Derive lateness from each route's arrival against its own cut-off so
+      // every dashboard agrees with transport, even after the cut-off changes.
       const lateRoutes = new Set(
         busRoutes
           .filter((bus) => {
             if (bus.overrideLate === true) return true
             if (bus.overrideLate === false) return false
             const arrival = toMinutes(bus.arrivalTime)
+            const cutoffMin = toMinutes(
+              settings.routeCutoffs?.[bus.route] || settings.busCutoff
+            )
             return arrival !== null && arrival > cutoffMin
           })
           .map((bus) => bus.route)
@@ -1885,6 +2888,7 @@ export function buildRecordsRouter({
         teacher,
         leader: leader?.name || null,
         cutoff: settings.busCutoff,
+        routeCutoffs: settings.routeCutoffs || {},
         stats: {
           roster: records.length,
           present: attendance.present,
@@ -2108,7 +3112,7 @@ export function buildRecordsRouter({
       // broadcasts also land in LeaderMessage, so they must not be mistaken for
       // the teacher's message or satisfy the close check.
       const teacher = await teacherOf(grade, section)
-      const [records, entryDoc, latestMessage, busRoutes, sectionNc] = await Promise.all([
+      const [records, entryDoc, latestMessage, busRoutes, sectionNc, dayMessages] = await Promise.all([
         DailyRecord.find({ date, grade, section }).lean(),
         EntrySection.findOne({ date, grade, section }).lean(),
         LeaderMessage.findOne({ date, grade, section, sender: teacher })
@@ -2116,13 +3120,18 @@ export function buildRecordsRouter({
           .lean(),
         BusLog.find({ date }).lean(),
         SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
+        LeaderMessage.find({ date, grade, section }).sort({ sentAt: -1 }).lean(),
       ])
 
-      const busByRoute = new Map(busRoutes.map((route) => [route.route, route]))
-      const cutoff = toMinutes(settings.busCutoff) || toMinutes('08:20')
-      const cutoffMin = cutoff
+      // The uploaded rows are labelled with the latest message of the day for
+      // the class: Announcement, Broadcast, Update or Authorized Exit. Those
+      // are the only four labels, and a day with no message stays blank.
+      const adminMessage = dayMessages.find((message) => MESSAGE_TYPES[message.type]) || null
+      const adminCategory = adminMessage ? MESSAGE_TYPES[adminMessage.type] || null : null
 
-      // Lateness follows the bus arrival against the 8:20 cut-off (or the
+      const busByRoute = new Map(busRoutes.map((route) => [route.route, route]))
+
+      // Lateness follows the bus arrival against that route's cut-off (or the
       // transport override), not a stored per-student flag.
       const lateRoutes = new Set(
         busRoutes
@@ -2130,6 +3139,9 @@ export function buildRecordsRouter({
             if (bus.overrideLate === true) return true
             if (bus.overrideLate === false) return false
             const arrival = toMinutes(bus.arrivalTime)
+            const cutoffMin = toMinutes(
+              settings.routeCutoffs?.[bus.route] || settings.busCutoff
+            )
             return arrival !== null && arrival > cutoffMin
           })
           .map((bus) => bus.route)
@@ -2140,6 +3152,9 @@ export function buildRecordsRouter({
         .map((record) => {
           const bus = busByRoute.get(record.busRoute)
           const arrival = toMinutes(bus?.arrivalTime)
+          const cutoffMin = toMinutes(
+            settings.routeCutoffs?.[record.busRoute] || settings.busCutoff
+          )
           return {
             rollNo: record.rollNo,
             name: record.name,
@@ -2231,6 +3246,12 @@ export function buildRecordsRouter({
             record.restrictionType === 'entry' && record.handover
               ? 'handed over'
               : record.resolutionStatus,
+          // The label shown on the teacher's Admin data sheet. Null means the
+          // admin sent no message for this section on this date.
+          category: adminCategory,
+          messageType: adminMessage?.type || null,
+          messageTitle: adminMessage?.title || null,
+          messageSentAt: adminMessage?.sentAt || null,
           acknowledgedAt: record.uploadAcknowledgedAt || null,
           acknowledgedBy: record.uploadAcknowledgedBy || null,
         }))
@@ -2273,6 +3294,7 @@ export function buildRecordsRouter({
         label: `${grade === 'PU1' ? '11' : '12'}${section}`,
         teacher,
         cutoff: settings.busCutoff,
+        routeCutoffs: settings.routeCutoffs || {},
         lateBuses,
         exit,
         entry,
@@ -2825,7 +3847,16 @@ export function buildRecordsRouter({
   const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
 
   const routeCutoffFor = (settings, route) =>
-    settings.routeCutoffs?.[route] || settings.busCutoff || '08:20'
+    settings.routeCutoffs?.[route] || settings.busCutoff || DEFAULT_BUS_CUTOFF
+
+  // A route schedule saved for the whole route wins over the timetable on a
+  // single day's bus log. An explicit empty string means the route has none.
+  const routeScheduleFor = (settings, route, fallback = null) => {
+    const schedules = settings.routeSchedules || {}
+    return Object.prototype.hasOwnProperty.call(schedules, route)
+      ? schedules[route]
+      : fallback
+  }
 
   // Students on a route absorb that route's late status, unless they were
   // unticked as absent riders.
@@ -2874,7 +3905,7 @@ export function buildRecordsRouter({
 
       return {
         route: log.route,
-        scheduledTime: log.scheduledTime || null,
+        scheduledTime: routeScheduleFor(settings, log.route, log.scheduledTime) || null,
         arrivalTime: log.arrivalTime || null,
         cutoff,
         status,
@@ -2902,11 +3933,355 @@ export function buildRecordsRouter({
     }
   }
 
+  // The route-management sheet lists every route known to the roster or the
+  // bus logs, not just the routes that happen to have a log today. It reuses
+  // Student.busRoute, BusLog and the shared Settings document.
+  router.get(
+    '/transport/routes',
+    api(async (req, res) => {
+      const settings = await loadSettings(Settings)
+      const [studentRoutes, logRoutes, countRows, latestSchedules] = await Promise.all([
+        Student.distinct('busRoute', { busRoute: { $ne: null } }),
+        BusLog.distinct('route'),
+        Student.aggregate([
+          { $match: { busRoute: { $ne: null } } },
+          { $group: { _id: '$busRoute', count: { $sum: 1 } } },
+        ]),
+        BusLog.aggregate([
+          { $match: { scheduledTime: { $ne: null } } },
+          { $sort: { date: -1 } },
+          { $group: { _id: '$route', scheduledTime: { $first: '$scheduledTime' } } },
+        ]),
+      ])
+
+      const names = [
+        ...new Set(
+          [...studentRoutes, ...logRoutes]
+            .filter(Boolean)
+            .map((route) => String(route).toUpperCase())
+        ),
+      ].sort(byRoute)
+
+      const riders = new Map(
+        countRows.map((row) => [String(row._id).toUpperCase(), row.count])
+      )
+      const storedSchedules = new Map(
+        latestSchedules.map((row) => [String(row._id).toUpperCase(), row.scheduledTime])
+      )
+
+      res.json({
+        date: todayIso(),
+        defaultCutoff: settings.busCutoff,
+        routes: names.map((route) => ({
+          route,
+          scheduledTime:
+            routeScheduleFor(settings, route, storedSchedules.get(route) || null) || null,
+          cutoff: routeCutoffFor(settings, route),
+          cutoffOverride: Boolean(settings.routeCutoffs?.[route]),
+          students: riders.get(route) || 0,
+        })),
+      })
+    })
+  )
+
+  // Update the route timetable and its late cut-off. The timetable lives on
+  // the shared settings document so it survives across days; the matching
+  // day's bus log is kept in step for screens that read the log directly.
+  router.put(
+    '/transport/routes/:route',
+    api(async (req, res) => {
+      const route = String(req.params.route || '').trim().toUpperCase()
+      if (!route) throw httpError(400, 'Choose a route to update.')
+
+      const body = req.body || {}
+      const hasSchedule = Object.prototype.hasOwnProperty.call(body, 'scheduledTime')
+      const hasCutoff = Object.prototype.hasOwnProperty.call(body, 'cutoff')
+      if (!hasSchedule && !hasCutoff) {
+        throw httpError(400, 'Change the scheduled time or the cut-off first.')
+      }
+
+      const scheduled = hasSchedule ? String(body.scheduledTime || '').trim() : ''
+      const cutoff = hasCutoff ? String(body.cutoff || '').trim() : ''
+      if (hasSchedule && scheduled && !TIME_PATTERN.test(scheduled)) {
+        throw httpError(400, 'Use a scheduled time like 08:05.')
+      }
+      if (hasCutoff && cutoff && !TIME_PATTERN.test(cutoff)) {
+        throw httpError(400, 'Use a cut-off time like 08:22.')
+      }
+
+      const known = await Promise.all([
+        Student.exists({ busRoute: route }),
+        BusLog.exists({ route }),
+      ])
+      if (!known.some(Boolean)) throw httpError(404, 'That route is not on record.')
+
+      const settings = await loadSettings(Settings)
+      const nextSchedules = { ...(settings.routeSchedules || {}) }
+      const nextCutoffs = { ...(settings.routeCutoffs || {}) }
+
+      if (hasSchedule) nextSchedules[route] = scheduled
+      if (hasCutoff) {
+        // The default cut-off is not an override, so clearing it or setting it
+        // to the default keeps the shared default in charge.
+        if (cutoff && cutoff !== settings.busCutoff) nextCutoffs[route] = cutoff
+        else delete nextCutoffs[route]
+      }
+
+      await Settings.findOneAndUpdate(
+        { key: 'main' },
+        { $set: { routeSchedules: nextSchedules, routeCutoffs: nextCutoffs } },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      )
+
+      const rawDate = String(body.date || '').trim()
+      if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+        throw httpError(400, 'Use a date like 2026-11-19.')
+      }
+      const day = rawDate || todayIso()
+      const log = await BusLog.findOne({ date: day, route }).lean()
+      const effectiveCutoff = nextCutoffs[route] || settings.busCutoff
+
+      if (log) {
+        const logPatch = {}
+        if (hasSchedule) logPatch.scheduledTime = scheduled || null
+
+        if (hasCutoff) {
+          const override = typeof log.overrideLate === 'boolean'
+          if (!override) {
+            const late = Boolean(
+              log.arrivalTime && toMinutes(log.arrivalTime) > toMinutes(effectiveCutoff)
+            )
+            logPatch.late = late
+            await BusLog.updateOne({ _id: log._id }, { $set: logPatch })
+            await applyRouteLate(day, route, late)
+          } else if (Object.keys(logPatch).length > 0) {
+            await BusLog.updateOne({ _id: log._id }, { $set: logPatch })
+          }
+        } else if (Object.keys(logPatch).length > 0) {
+          await BusLog.updateOne({ _id: log._id }, { $set: logPatch })
+        }
+      }
+
+      const savedSchedule = routeScheduleFor(
+        { ...settings, routeSchedules: nextSchedules },
+        route,
+        log?.scheduledTime || null
+      )
+      const details = []
+      if (hasSchedule) details.push(`timetable ${scheduled || 'cleared'}`)
+      if (hasCutoff) {
+        details.push(
+          `cut-off ${effectiveCutoff}${nextCutoffs[route] ? '' : ' (default)'}`
+        )
+      }
+      await writeAudit(AuditLog, 'Bus route updated', `${route}: ${details.join(', ')}`)
+
+      res.json({
+        ok: true,
+        date: day,
+        route: {
+          route,
+          scheduledTime: savedSchedule || null,
+          cutoff: effectiveCutoff,
+          cutoffOverride: Boolean(nextCutoffs[route]),
+        },
+      })
+    })
+  )
+
   router.get(
     '/transport/today',
     api(async (req, res) => {
       await ensureToday()
       res.json(await transportDay(req.query.date || todayIso()))
+    })
+  )
+
+  // The route manager edits the students already assigned to one route. The
+  // roster stays in Student.busRoute; this view just lists it for the editor.
+  router.get(
+    '/transport/routes/:route/students',
+    api(async (req, res) => {
+      const route = String(req.params.route || '').trim().toUpperCase()
+      const known = await Promise.all([
+        Student.exists({ busRoute: route }),
+        BusLog.exists({ route }),
+      ])
+      if (!known.some(Boolean)) throw httpError(404, 'That route is not on record.')
+
+      const students = await Student.find({ busRoute: route })
+        .select('rollNo name grade section busRoute')
+        .sort({ rollNo: 1 })
+        .lean()
+
+      res.json({
+        route,
+        students: students.map((student) => ({
+          rollNo: student.rollNo,
+          name: student.name,
+          section: classLabelOf(student.grade, student.section),
+          busRoute: student.busRoute,
+        })),
+      })
+    })
+  )
+
+  // Move one student to another bus route. The daily rows follow the roster
+  // so counts and late status on every screen change with the new route.
+  router.put(
+    '/transport/routes/:route/students/:rollNo',
+    api(async (req, res) => {
+      const fromRoute = String(req.params.route || '').trim().toUpperCase()
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
+      const targetRoute = req.body?.route
+        ? String(req.body.route).trim().toUpperCase()
+        : null
+
+      const student = await Student.findOne({ rollNo, busRoute: fromRoute })
+      if (!student) throw httpError(404, 'That student is not assigned to this route.')
+      if (targetRoute === fromRoute) {
+        res.json({ ok: true, route: targetRoute, student })
+        return
+      }
+
+      if (targetRoute) {
+        const known = await Promise.all([
+          Student.exists({ busRoute: targetRoute }),
+          BusLog.exists({ route: targetRoute }),
+        ])
+        if (!known.some(Boolean)) throw httpError(404, 'That route is not on record.')
+      }
+
+      student.busRoute = targetRoute
+      await student.save()
+
+      await DailyRecord.updateMany(
+        { rollNo },
+        { $set: { busRoute: targetRoute, busLate: false } }
+      )
+      if (targetRoute) await syncRouteLogs(todayIso(), [targetRoute])
+
+      await writeAudit(
+        AuditLog,
+        'Student bus route reassigned',
+        `${rollNo}: ${fromRoute} → ${targetRoute || 'No route'}`
+      )
+
+      res.json({ ok: true, fromRoute, route: targetRoute, student })
+    })
+  )
+
+  // The route manager also adds a student to a route: a new name that is not
+  // on the master roster yet gets a roll number, a class and the route it was
+  // added from, and the day's row so every screen counts it straight away.
+  router.post(
+    '/transport/routes/:route/students',
+    api(async (req, res) => {
+      const route = String(req.params.route || '').trim().toUpperCase()
+      const known = await Promise.all([
+        Student.exists({ busRoute: route }),
+        BusLog.exists({ route }),
+      ])
+      if (!known.some(Boolean)) throw httpError(404, 'That route is not on record.')
+
+      const { rollNo, name, grade, section } = req.body || {}
+      if (!rollNo || !name || !grade || !section) {
+        throw httpError(400, 'Roll number, name, grade and section are required.')
+      }
+      const normRoll = String(rollNo).trim().toUpperCase()
+      const normGrade = String(grade).toUpperCase() === 'PU2' ? 'PU2' : 'PU1'
+      const normSection = String(section).trim().toUpperCase()
+      if (!/^[A-Z0-9_-]{2,20}$/.test(normRoll)) {
+        throw httpError(400, 'Use a roll number like 11A01.')
+      }
+      if (!/^[A-Z]{1,2}$/.test(normSection)) throw httpError(400, 'Pick the class section.')
+      const clearName = String(name).trim().slice(0, 80)
+      if (clearName.length < 2) throw httpError(400, 'Enter the student name.')
+
+      const exists = await Student.findOne({ rollNo: normRoll }).lean()
+      if (exists) {
+        throw httpError(
+          400,
+          `${normRoll} is already on the roster as ${exists.name}. Rename that student instead.`
+        )
+      }
+
+      const student = await Student.create({
+        rollNo: normRoll,
+        name: clearName,
+        grade: normGrade,
+        section: normSection,
+        busRoute: route,
+      })
+
+      const day = todayIso()
+      await DailyRecord.updateOne(
+        { date: day, rollNo: normRoll },
+        {
+          $setOnInsert: {
+            date: day,
+            student: student._id,
+            rollNo: student.rollNo,
+            name: student.name,
+            grade: student.grade,
+            section: student.section,
+            attendance: 'present',
+            busRoute: route,
+            busLate: false,
+            rider: true,
+          },
+        },
+        { upsert: true }
+      )
+      await syncRouteLogs(day, [route])
+
+      await writeAudit(
+        AuditLog,
+        'Student added to bus route',
+        `${normRoll}: ${student.name} (${normGrade}/${normSection}) → ${route}`
+      )
+
+      res.status(201).json({
+        ok: true,
+        student: {
+          rollNo: student.rollNo,
+          name: student.name,
+          section: classLabelOf(student.grade, student.section),
+          busRoute: student.busRoute,
+        },
+      })
+    })
+  )
+
+  // Renaming a student from the route manager keeps the roster and every daily
+  // row in step, so attendance, transport and gate screens show one name.
+  router.put(
+    '/transport/students/:rollNo',
+    api(async (req, res) => {
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
+      const name = String(req.body?.name || '').trim().slice(0, 80)
+      if (name.length < 2) throw httpError(400, 'Enter the student name.')
+
+      const student = await Student.findOne({ rollNo })
+      if (!student) throw httpError(404, 'That student is not on the master roster.')
+
+      const before = student.name
+      if (before !== name) {
+        student.name = name
+        await student.save()
+        await DailyRecord.updateMany({ rollNo }, { $set: { name } })
+        await writeAudit(AuditLog, 'Student renamed', `${rollNo}: ${before} → ${name}`)
+      }
+
+      res.json({
+        ok: true,
+        student: {
+          rollNo: student.rollNo,
+          name: student.name,
+          section: classLabelOf(student.grade, student.section),
+          busRoute: student.busRoute,
+        },
+      })
     })
   )
 
@@ -2942,7 +4317,7 @@ export function buildRecordsRouter({
     }
 
     const settings = await loadSettings(Settings)
-    const cutoff = toMinutes(settings.busCutoff) || toMinutes('08:20')
+    const cutoff = toMinutes(settings.busCutoff) || toMinutes(DEFAULT_BUS_CUTOFF)
     const logs = await BusLog.find({ date: day, route: { $in: wanted } }).lean()
     await Promise.all(
       logs.map((log) => {
@@ -3263,7 +4638,7 @@ export function buildRecordsRouter({
       }
 
       // Select by route and rider, not the stored flag, so routes that became
-      // late when the cut-off moved to 08:20 can still be converted.
+      // late when the cut-off moved to 08:22 can still be converted.
       const lateStudents = await DailyRecord.find({
         date: day,
         busRoute: route,
@@ -3573,15 +4948,16 @@ export function buildRecordsRouter({
           .then((rows) => rows.sort((a, b) => byRoute(a.route, b.route))),
       ])
 
-      // The gate shows the same live lateness as transport, based on the 8:20
-      // cut-off rather than the last stored flag.
+      // The gate shows the same live lateness as transport, using each route's
+      // own cut-off rather than a single default or the last stored flag.
       const settings = await loadSettings(Settings)
-      const cutoffMin = toMinutes(settings.busCutoff)
       const busRiders = await DailyRecord.find({ date, busRoute: { $ne: null } })
         .select('rollNo name grade section busRoute rider')
         .lean()
       const buses = busLogs.map((bus) => {
         const arrival = toMinutes(bus.arrivalTime)
+        const cutoff = routeCutoffFor(settings, bus.route)
+        const cutoffMin = toMinutes(cutoff)
         const overridden = bus.overrideLate === true || bus.overrideLate === false
         const late = overridden
           ? bus.overrideLate
@@ -3597,9 +4973,10 @@ export function buildRecordsRouter({
         return {
           ...bus,
           late,
+          cutoff,
           students,
           affectedStudents: students.length,
-          scheduledTime: bus.scheduledTime || settings.busCutoff,
+          scheduledTime: routeScheduleFor(settings, bus.route, bus.scheduledTime) || null,
         }
       })
 

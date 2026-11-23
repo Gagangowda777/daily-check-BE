@@ -452,7 +452,7 @@ async function main() {
       action: index % 2 === 0 ? 'Settings updated' : 'Message sent',
       detail:
         index % 2 === 0
-          ? 'cutoff 08:20 · 8 reasons · no route overrides'
+          ? `cutoff ${DEFAULT_BUS_CUTOFF} · 8 reasons · no route overrides`
           : 'Update → PU1 (17 section(s))',
     }))
   )

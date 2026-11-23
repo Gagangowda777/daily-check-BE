@@ -22,13 +22,13 @@ export const DEFAULT_ENTRY_SUBJECTS = [
   'All Subjects',
 ]
 
-export const DEFAULT_BUS_CUTOFF = '08:20'
+export const DEFAULT_BUS_CUTOFF = '08:22'
 
 export const ROLE_LABELS = {
   superadmin: 'Super Admin',
   admin: 'Admin / Coordinator',
   teacher: 'Class Teacher',
-  transport: 'Transport In-charge',
+  transport: 'Transport In-Charge',
   leader: 'Class Leader',
   gate: 'Gate / Security',
 }
