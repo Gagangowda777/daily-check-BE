@@ -3247,8 +3247,12 @@ export function buildRecordsRouter({
           // The pending subjects as a list, so the teacher's admin-data sheet
           // can clear them without re-reading the joined detail text.
           subjects: record.pendingSubjects || [],
+          // A handover stays visible until the teacher sets an outcome on the
+          // row, so a later status always wins over the handover flag.
           status:
-            record.restrictionType === 'entry' && record.handover
+            record.restrictionType === 'entry' &&
+            record.handover &&
+            record.resolutionStatus === 'pending'
               ? 'handed over'
               : record.resolutionStatus,
           // The label shown on the teacher's Admin data sheet. Null means the
@@ -3455,12 +3459,9 @@ export function buildRecordsRouter({
   router.post(
     '/teacher/exit/:rollNo/absent',
     api(async (req, res) => {
-      const { record, day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
-      if (record.resolutionStatus === 'resolved') {
-        throw httpError(400, 'This exit restriction is already resolved for today.')
-      }
-      const reason = String(req.body?.reason || '').trim()
-      if (!reason) throw httpError(400, 'Give a reason for marking the student absent.')
+      const { day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
+      // The teacher sets the status from a dropdown; the reason is optional.
+      const reason = String(req.body?.reason || '').trim() || 'Marked absent by the class teacher'
 
       await DailyRecord.updateOne(
         { date: day, rollNo, restrictionType: 'exit' },
@@ -3474,12 +3475,9 @@ export function buildRecordsRouter({
   router.post(
     '/teacher/exit/:rollNo/excuse',
     api(async (req, res) => {
-      const { record, day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
-      if (record.resolutionStatus === 'resolved') {
-        throw httpError(400, 'This exit restriction is already resolved for today.')
-      }
-      const approver = String(req.body?.approver || '').trim()
-      if (!approver) throw httpError(400, 'Who approved the excuse?')
+      const { day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
+      // No approver is asked for on the sheet; the teacher is the approver.
+      const approver = String(req.body?.approver || '').trim() || 'Class teacher'
 
       await DailyRecord.updateOne(
         { date: day, rollNo, restrictionType: 'exit' },
@@ -3501,12 +3499,9 @@ export function buildRecordsRouter({
   router.post(
     '/teacher/exit/:rollNo/resolve',
     api(async (req, res) => {
-      const { record, day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
-      if (record.resolutionStatus !== 'acknowledged') {
-        throw httpError(400, 'Acknowledge the restriction before resolving it.')
-      }
-      const note = String(req.body?.note || '').trim()
-      if (!note) throw httpError(400, 'A short resolution note is required.')
+      const { day, rollNo } = await findTeacherRecord(req, { restrictionType: 'exit' })
+      // The status is set straight from the sheet, so no note is required.
+      const note = String(req.body?.note || '').trim() || 'Resolved by the class teacher'
 
       await DailyRecord.updateOne(
         { date: day, rollNo, restrictionType: 'exit' },
@@ -3521,9 +3516,6 @@ export function buildRecordsRouter({
     '/teacher/entry/:rollNo/submitted',
     api(async (req, res) => {
       const { record, day, rollNo } = await findTeacherRecord(req, { restrictionType: 'entry' })
-      if (record.resolutionStatus !== 'pending') {
-        throw httpError(400, 'This entry restriction is already closed.')
-      }
 
       const cleared = Array.isArray(req.body?.cleared) ? req.body.cleared : []
       const current = record.pendingSubjects?.length
@@ -3562,8 +3554,8 @@ export function buildRecordsRouter({
         {
           $set: {
             resolutionStatus: 'absent',
-            resolutionNote: note || 'Student absent',
             resolvedOn: null,
+            resolutionNote: note || 'Student absent',
           },
         }
       )
@@ -4041,17 +4033,30 @@ export function buildRecordsRouter({
     )
   }
 
-  const transportDay = async (date) => {
+  // `lite` answers the sheets that only need the route's arrival and how many
+  // of its riders were late (the data-entry bus log). The full student list is
+  // a few hundred kilobytes, so those screens ask for counts only.
+  const transportDay = async (date, { lite = false } = {}) => {
     const settings = await loadSettings(Settings)
     const [logs, records] = await Promise.all([
       BusLog.find({ date }).sort({ route: 1 }).lean(),
-      DailyRecord.find({ date, busRoute: { $ne: null } })
-        .select('rollNo name grade section busRoute busLate rider attendance')
-        .lean(),
+      lite
+        ? DailyRecord.aggregate([
+            { $match: { date, busRoute: { $ne: null }, rider: { $ne: false } } },
+            { $group: { _id: '$busRoute', riders: { $sum: 1 } } },
+          ])
+        : DailyRecord.find({ date, busRoute: { $ne: null } })
+            .select('rollNo name grade section busRoute busLate rider attendance')
+            .lean(),
     ])
 
     const roster = new Map()
+    const riderCounts = new Map()
     for (const record of records) {
+      if (lite) {
+        riderCounts.set(record._id, record.riders || 0)
+        continue
+      }
       if (!roster.has(record.busRoute)) roster.set(record.busRoute, [])
       roster.get(record.busRoute).push(record)
     }
@@ -4077,6 +4082,10 @@ export function buildRecordsRouter({
           busLate: Boolean(late) && student.rider !== false,
         }))
 
+      const riders = lite
+        ? riderCounts.get(log.route) || 0
+        : students.filter((student) => student.rider).length
+
       return {
         route: log.route,
         scheduledTime: routeScheduleFor(settings, log.route, log.scheduledTime) || null,
@@ -4090,7 +4099,8 @@ export function buildRecordsRouter({
             ? { late, reason: log.overrideReason, at: log.overrideAt }
             : null,
         students,
-        riders: students.filter((student) => student.rider).length,
+        riders,
+        studentsLate: lite ? (late ? riders : 0) : students.filter((student) => student.busLate).length,
       }
     })
       .sort((a, b) => byRoute(a.route, b.route))
@@ -4267,7 +4277,9 @@ export function buildRecordsRouter({
     '/transport/today',
     api(async (req, res) => {
       await ensureToday()
-      res.json(await transportDay(req.query.date || todayIso()))
+      res.json(
+        await transportDay(req.query.date || todayIso(), { lite: req.query.lite === '1' })
+      )
     })
   )
 
@@ -5661,6 +5673,20 @@ export function buildRecordsRouter({
 
   const EXIT_SHEET_STATUSES = ['pending', 'acknowledged', 'absent', 'excused', 'resolved']
 
+  // Two requests can race for the same day's row; a duplicate insert is fine.
+  const bulkWriteSafe = async (Model, ops) => {
+    if (!ops.length) return
+    try {
+      await Model.bulkWrite(ops, { ordered: false })
+    } catch (error) {
+      const duplicatesOnly =
+        error?.code === 11000 ||
+        (Array.isArray(error?.writeErrors) &&
+          error.writeErrors.every((entry) => entry?.code === 11000))
+      if (!duplicatesOnly) throw error
+    }
+  }
+
   const insertDefaults = (day, student) => ({
     date: day,
     student: student._id,
@@ -5754,17 +5780,22 @@ export function buildRecordsRouter({
         throw httpError(400, 'Add at least one roll number to the sheet.')
       }
 
-      const students = await Student.find({ rollNo: { $in: rollNos } }).lean()
+      // Only the rows being saved are read off the roster, and the sheet is
+      // written in one bulk call: a query per row made a full sheet slow.
+      const students = await Student.find({ rollNo: { $in: rollNos } })
+        .select('_id rollNo name grade section busRoute')
+        .lean()
       const studentMap = new Map(students.map((student) => [student.rollNo, student]))
       const errors = []
       let saved = 0
+      const ops = []
 
       // A row the coordinator deleted from the sheet is cleared from the
       // register for that day only; other days keep their history.
-      for (const rollNo of removedRolls) {
-        if (!studentMap.has(rollNo)) continue
-        await DailyRecord.updateOne(
-          { date: day, rollNo, restrictionType: sheet },
+      const clearedRolls = removedRolls.filter((rollNo) => studentMap.has(rollNo))
+      if (clearedRolls.length) {
+        await DailyRecord.updateMany(
+          { date: day, rollNo: { $in: clearedRolls }, restrictionType: sheet },
           {
             $set: {
               restrictionType: null,
@@ -5777,7 +5808,7 @@ export function buildRecordsRouter({
             },
           }
         )
-        saved += 1
+        saved += clearedRolls.length
       }
 
       for (const row of rows) {
@@ -5794,51 +5825,57 @@ export function buildRecordsRouter({
           const status = EXIT_SHEET_STATUSES.includes(row.status) ? row.status : 'pending'
           const reason = String(row.reason || '').trim() || 'Noted by coordinator'
           const resolved = status === 'resolved'
-          await DailyRecord.findOneAndUpdate(
-            { date: day, rollNo },
-            {
-              $set: {
-                restrictionType: 'exit',
-                restrictionReason: reason,
-                restrictionUntilResolved: !resolved,
-                restrictionEndDate: null,
-                pendingSubjects: [],
-                resolutionStatus: status,
-                resolvedOn: resolved ? day : null,
-                // A fresh upload has to be acknowledged again.
-                uploadAcknowledgedAt: null,
-                uploadAcknowledgedBy: null,
+          ops.push({
+            updateOne: {
+              filter: { date: day, rollNo },
+              update: {
+                $set: {
+                  restrictionType: 'exit',
+                  restrictionReason: reason,
+                  restrictionUntilResolved: !resolved,
+                  restrictionEndDate: null,
+                  pendingSubjects: [],
+                  resolutionStatus: status,
+                  resolvedOn: resolved ? day : null,
+                  // A fresh upload has to be acknowledged again.
+                  uploadAcknowledgedAt: null,
+                  uploadAcknowledgedBy: null,
+                },
+                $setOnInsert: insertDefaults(day, student),
               },
-              $setOnInsert: insertDefaults(day, student),
+              upsert: true,
             },
-            { upsert: true }
-          )
+          })
         } else {
           const subjects = String(row.subjects || '')
             .split(/[,;/+]+/)
             .map((item) => item.trim())
             .filter(Boolean)
-          await DailyRecord.findOneAndUpdate(
-            { date: day, rollNo },
-            {
-              $set: {
-                restrictionType: 'entry',
-                restrictionReason: subjects.length ? subjects.join(', ') : 'All Subjects',
-                pendingSubjects: subjects.length ? subjects : ['All Subjects'],
-                restrictionUntilResolved: false,
-                restrictionEndDate: null,
-                resolutionStatus: 'pending',
-                resolvedOn: null,
-                uploadAcknowledgedAt: null,
-                uploadAcknowledgedBy: null,
+          ops.push({
+            updateOne: {
+              filter: { date: day, rollNo },
+              update: {
+                $set: {
+                  restrictionType: 'entry',
+                  restrictionReason: subjects.length ? subjects.join(', ') : 'All Subjects',
+                  pendingSubjects: subjects.length ? subjects : ['All Subjects'],
+                  restrictionUntilResolved: false,
+                  restrictionEndDate: null,
+                  resolutionStatus: 'pending',
+                  resolvedOn: null,
+                  uploadAcknowledgedAt: null,
+                  uploadAcknowledgedBy: null,
+                },
+                $setOnInsert: insertDefaults(day, student),
               },
-              $setOnInsert: insertDefaults(day, student),
+              upsert: true,
             },
-            { upsert: true }
-          )
+          })
         }
         saved += 1
       }
+
+      await bulkWriteSafe(DailyRecord, ops)
 
       // A student who is already on yesterday's sheet is worth flagging: the
       // coordinator may be repeating a row that was never cleared.
@@ -5900,16 +5937,6 @@ export function buildRecordsRouter({
     return day
   }
 
-  const carriedRow = (record) => ({
-    rollNo: record.rollNo,
-    name: record.name,
-    classLabel: classLabelOf(record.grade, record.section),
-    reason: record.restrictionReason || 'Exit restriction',
-    status: record.resolutionStatus,
-    extraClass: record.extraClassStatus || null,
-    carriedFrom: record.date,
-  })
-
   // A student whose exit restriction was not resolved (absent, excused, did
   // not turn up for the extra class, or simply acknowledged) is put on the
   // next school day's sheet automatically. The coordinator is told why, and
@@ -5936,6 +5963,10 @@ export function buildRecordsRouter({
       const existing = new Map(today.map((row) => [row.rollNo, row]))
       const items = []
 
+      // Decide what moves before touching the register, so a full carry-over is
+      // one roster read and two bulk writes instead of a query per student.
+      const pending = []
+      const alreadyListed = []
       for (const row of yesterday) {
         // One carry per day: a row already moved forward is never repeated, so
         // a coordinator who removes it by hand keeps it removed.
@@ -5943,60 +5974,114 @@ export function buildRecordsRouter({
 
         const current = existing.get(row.rollNo)
         if (current && current.restrictionType === 'exit') {
-          await DailyRecord.updateOne({ _id: row._id }, { $set: { carriedToDate: date } })
+          alreadyListed.push(row)
           continue
         }
-
-        const student = await Student.findOne({ rollNo: row.rollNo }).lean()
-        if (!student) continue
-
-        const saved = await DailyRecord.findOneAndUpdate(
-          { date, rollNo: row.rollNo },
-          {
-            $set: {
-              restrictionType: 'exit',
-              restrictionReason: row.restrictionReason || 'Exit restriction',
-              restrictionUntilResolved: true,
-              restrictionEndDate: null,
-              pendingSubjects: [],
-              resolutionStatus: 'pending',
-              resolvedOn: null,
-              acknowledgedBy: null,
-              acknowledgedAt: null,
-              uploadAcknowledgedAt: null,
-              uploadAcknowledgedBy: null,
-              extraClassStatus: null,
-              extraClassMarkedAt: null,
-              extraClassMarkedBy: null,
-              carriedToDate: null,
-            },
-            $setOnInsert: insertDefaults(date, student),
-          },
-          { upsert: true, new: true }
-        ).lean()
-
-        await DailyRecord.updateOne({ _id: row._id }, { $set: { carriedToDate: date } })
-        items.push({ ...carriedRow(saved), carriedFrom: previous })
+        pending.push(row)
       }
 
-      // "Add another reason" from the pop-up: appended, never overwritten.
-      const extraReasons = Array.isArray(req.body?.items) ? req.body.items : []
-      for (const update of extraReasons) {
-        const rollNo = String(update.rollNo || '').trim().toUpperCase()
-        const extra = String(update.extraReason || '').trim()
-        if (!rollNo || !extra) continue
+      const rollNos = [...new Set(pending.map((row) => row.rollNo))]
+      const students = rollNos.length
+        ? await Student.find({ rollNo: { $in: rollNos } })
+            .select('_id rollNo name grade section busRoute')
+            .lean()
+        : []
+      const studentMap = new Map(students.map((student) => [student.rollNo, student]))
 
-        const record = await DailyRecord.findOne({ date, rollNo, restrictionType: 'exit' })
-        if (!record) continue
-        const parts = String(record.restrictionReason || 'Exit restriction')
-          .split(' · ')
-          .map((part) => part.trim())
-          .filter(Boolean)
-        if (parts.some((part) => part.toLowerCase() === extra.toLowerCase())) continue
-        record.restrictionReason = [...parts, extra].join(' · ')
-        await record.save()
-        const listed = items.find((item) => item.rollNo === rollNo)
-        if (listed) listed.reason = record.restrictionReason
+      const carryOps = []
+      const markOps = alreadyListed.map((row) => ({
+        updateOne: { filter: { _id: row._id }, update: { $set: { carriedToDate: date } } },
+      }))
+
+      for (const row of pending) {
+        const student = studentMap.get(row.rollNo)
+        // A student no longer on the roster keeps the row unmarked so it is
+        // picked up again once they are back.
+        if (!student) continue
+
+        carryOps.push({
+          updateOne: {
+            filter: { date, rollNo: row.rollNo },
+            update: {
+              $set: {
+                restrictionType: 'exit',
+                restrictionReason: row.restrictionReason || 'Exit restriction',
+                restrictionUntilResolved: true,
+                restrictionEndDate: null,
+                pendingSubjects: [],
+                resolutionStatus: 'pending',
+                resolvedOn: null,
+                acknowledgedBy: null,
+                acknowledgedAt: null,
+                uploadAcknowledgedAt: null,
+                uploadAcknowledgedBy: null,
+                extraClassStatus: null,
+                extraClassMarkedAt: null,
+                extraClassMarkedBy: null,
+                carriedToDate: null,
+              },
+              $setOnInsert: insertDefaults(date, student),
+            },
+            upsert: true,
+          },
+        })
+        markOps.push({
+          updateOne: { filter: { _id: row._id }, update: { $set: { carriedToDate: date } } },
+        })
+        items.push({
+          rollNo: row.rollNo,
+          name: student.name,
+          classLabel: classLabelOf(student.grade, student.section),
+          reason: row.restrictionReason || 'Exit restriction',
+          status: 'pending',
+          extraClass: null,
+          carriedFrom: previous,
+        })
+      }
+
+      // Today's rows are written before yesterday's are marked carried, so a
+      // failed write can never lose a carry.
+      await bulkWriteSafe(DailyRecord, carryOps)
+      await bulkWriteSafe(DailyRecord, markOps)
+
+      // "Add another reason" from the pop-up: appended, never overwritten.
+      const extraReasons = (Array.isArray(req.body?.items) ? req.body.items : [])
+        .map((update) => ({
+          rollNo: String(update.rollNo || '').trim().toUpperCase(),
+          extra: String(update.extraReason || '').trim(),
+        }))
+        .filter((update) => update.rollNo && update.extra)
+
+      if (extraReasons.length) {
+        const records = await DailyRecord.find({
+          date,
+          rollNo: { $in: [...new Set(extraReasons.map((update) => update.rollNo))] },
+          restrictionType: 'exit',
+        })
+          .select('rollNo restrictionReason')
+          .lean()
+        const byRoll = new Map(records.map((record) => [record.rollNo, record]))
+        const reasonOps = []
+
+        for (const { rollNo, extra } of extraReasons) {
+          const record = byRoll.get(rollNo)
+          if (!record) continue
+          const parts = String(record.restrictionReason || 'Exit restriction')
+            .split(' · ')
+            .map((part) => part.trim())
+            .filter(Boolean)
+          if (parts.some((part) => part.toLowerCase() === extra.toLowerCase())) continue
+
+          const reason = [...parts, extra].join(' · ')
+          record.restrictionReason = reason
+          reasonOps.push({
+            updateOne: { filter: { _id: record._id }, update: { $set: { restrictionReason: reason } } },
+          })
+          const listed = items.find((item) => item.rollNo === rollNo)
+          if (listed) listed.reason = reason
+        }
+
+        await bulkWriteSafe(DailyRecord, reasonOps)
       }
 
       if (items.length) {
