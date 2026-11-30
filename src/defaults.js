@@ -31,6 +31,7 @@ export const ROLE_LABELS = {
   transport: 'Transport In-Charge',
   leader: 'Class Leader',
   gate: 'Gate / Security',
+  disciplinary: 'Disciplinary In-Charge',
 }
 
 // Local (not UTC) calendar date, YYYY-MM-DD.

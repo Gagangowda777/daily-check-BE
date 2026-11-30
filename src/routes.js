@@ -10,11 +10,13 @@ import {
   DEFAULT_BUS_CUTOFF,
   DEFAULT_ENTRY_SUBJECTS,
   DEFAULT_EXIT_REASONS,
+  isSchoolDay,
   todayIso,
 } from './defaults.js'
 
 const SECOND_CUTOFF = DEFAULT_BUS_CUTOFF
-const ENTRY_CUTOFF = '09:00'
+// The coordinator enters every section's data for the day before this clock.
+const ENTRY_CUTOFF = '10:30'
 const ACK_WINDOW_MINUTES = 30
 const EXIT_STATUSES = ['pending', 'acknowledged', 'absent', 'excused', 'resolved']
 const ACTIVE_WINDOW_DAYS = 30
@@ -3242,6 +3244,9 @@ export function buildRecordsRouter({
               : record.pendingSubjects?.length
                 ? record.pendingSubjects.join(', ')
                 : record.restrictionReason || 'All subjects',
+          // The pending subjects as a list, so the teacher's admin-data sheet
+          // can clear them without re-reading the joined detail text.
+          subjects: record.pendingSubjects || [],
           status:
             record.restrictionType === 'entry' && record.handover
               ? 'handed over'
@@ -3807,6 +3812,175 @@ export function buildRecordsRouter({
         acknowledgedAt: record.uploadAcknowledgedAt,
         acknowledgedBy: teacher,
       })
+    })
+  )
+
+  // ---- extra class report (admin and super admin) ------------------------
+
+  // How often each student served the extra class their acknowledged exit
+  // restriction put them on, over any date range and section.
+  router.get(
+    '/reports/extra-class',
+    api(async (req, res) => {
+      const to = String(req.query.to || todayIso())
+      const from = String(req.query.from || to)
+      const grade = ['PU1', 'PU2'].includes(req.query.grade) ? req.query.grade : null
+      const section =
+        req.query.section && req.query.section !== 'ALL' ? String(req.query.section) : null
+
+      const match = {
+        date: { $gte: from, $lte: to },
+        restrictionType: 'exit',
+        // The same population the extra class runs on: rows the class teacher
+        // acknowledged, plus rows where the disciplinary desk already recorded
+        // turnout (a later status change must not erase a served day).
+        $or: [
+          { resolutionStatus: 'acknowledged' },
+          { extraClassStatus: { $in: ['attended', 'missed'] } },
+        ],
+      }
+      if (grade) match.grade = grade
+      if (section) match.section = section
+
+      const rows = await DailyRecord.aggregate([
+        { $match: match },
+        { $sort: { date: 1 } },
+        {
+          $group: {
+            _id: '$rollNo',
+            name: { $last: '$name' },
+            grade: { $last: '$grade' },
+            section: { $last: '$section' },
+            days: { $sum: 1 },
+            served: {
+              $sum: { $cond: [{ $eq: ['$extraClassStatus', 'attended'] }, 1, 0] },
+            },
+            missed: {
+              $sum: { $cond: [{ $eq: ['$extraClassStatus', 'missed'] }, 1, 0] },
+            },
+            lastDate: { $max: '$date' },
+          },
+        },
+        { $sort: { section: 1, name: 1 } },
+      ])
+
+      const items = rows.map((row) => ({
+        rollNo: row._id,
+        name: row.name,
+        grade: row.grade,
+        section: row.section,
+        classLabel: classLabelOf(row.grade, row.section),
+        days: row.days,
+        served: row.served,
+        missed: row.missed,
+        notMarked: row.days - row.served - row.missed,
+        lastDate: row.lastDate,
+      }))
+
+      const summary = items.reduce(
+        (totals, row) => ({
+          students: totals.students + 1,
+          days: totals.days + row.days,
+          served: totals.served + row.served,
+          missed: totals.missed + row.missed,
+          notMarked: totals.notMarked + row.notMarked,
+          servedStudents: totals.servedStudents + (row.served > 0 ? 1 : 0),
+        }),
+        { students: 0, days: 0, served: 0, missed: 0, notMarked: 0, servedStudents: 0 }
+      )
+
+      res.json({ from, to, grade: grade || 'ALL', section: section || 'ALL', summary, rows: items })
+    })
+  )
+
+  // ---- disciplinary desk: the after-school extra class -------------------
+
+  // Students with an exit restriction the class teacher acknowledged sit the
+  // extra class from 3:30 to 5:30; this desk records whether they turned up.
+  const EXTRA_CLASS_WINDOW = { start: '15:30', end: '17:30' }
+
+  const extraClassRow = (record) => ({
+    rollNo: record.rollNo,
+    name: record.name,
+    grade: record.grade,
+    section: record.section,
+    classLabel: classLabelOf(record.grade, record.section),
+    reason: record.restrictionReason || '',
+    acknowledgedBy: record.acknowledgedBy || record.uploadAcknowledgedBy || null,
+    acknowledgedAt: record.acknowledgedAt || record.uploadAcknowledgedAt || null,
+    status: record.extraClassStatus || null,
+    markedAt: record.extraClassMarkedAt || null,
+    markedBy: record.extraClassMarkedBy || null,
+  })
+
+  router.get(
+    '/disciplinary/extra-class',
+    api(async (req, res) => {
+      const date = req.query.date || todayIso()
+      const records = await DailyRecord.find({
+        date,
+        restrictionType: 'exit',
+        resolutionStatus: 'acknowledged',
+      })
+        .sort({ grade: 1, section: 1, rollNo: 1 })
+        .lean()
+
+      const rows = records.map(extraClassRow)
+      const attended = rows.filter((row) => row.status === 'attended').length
+      const missed = rows.filter((row) => row.status === 'missed').length
+
+      res.json({
+        date,
+        window: EXTRA_CLASS_WINDOW,
+        rows,
+        summary: {
+          total: rows.length,
+          attended,
+          missed,
+          pending: rows.length - attended - missed,
+        },
+      })
+    })
+  )
+
+  router.post(
+    '/disciplinary/extra-class/:rollNo',
+    api(async (req, res) => {
+      const date = req.body?.date || todayIso()
+      const wanted = String(req.body?.status || '')
+      if (!['attended', 'missed', 'clear'].includes(wanted)) {
+        throw httpError(400, 'Mark the student as attended, missed, or clear the mark.')
+      }
+
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
+      const record = await DailyRecord.findOne({
+        date,
+        rollNo,
+        restrictionType: 'exit',
+        resolutionStatus: 'acknowledged',
+      })
+      if (!record) {
+        throw httpError(404, 'That student is not on the extra class list for this date.')
+      }
+
+      const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
+      if (wanted === 'clear') {
+        record.extraClassStatus = null
+        record.extraClassMarkedAt = null
+        record.extraClassMarkedBy = null
+      } else {
+        record.extraClassStatus = wanted
+        record.extraClassMarkedAt = nowClock()
+        record.extraClassMarkedBy = by
+      }
+      await record.save()
+
+      await writeAudit(
+        AuditLog,
+        'Extra class turnout',
+        `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ${wanted} for ${date} by ${by}`
+      )
+      res.json({ ok: true, row: extraClassRow(record) })
     })
   )
 
@@ -5705,7 +5879,135 @@ export function buildRecordsRouter({
         `${saved} row(s) saved for ${day} by ${author}`
       )
 
-      res.json({ ok: true, saved, errors, repeats })
+      // The coordinator must finish every section's data before the daily
+      // deadline; a later save is still kept so mistakes can be corrected,
+      // but the screen flags it as late.
+      const late = day === todayIso() && clockNow() > toMinutes(ENTRY_CUTOFF)
+
+      res.json({ ok: true, saved, errors, repeats, cutoff: ENTRY_CUTOFF, late })
+    })
+  )
+
+  // ---- carry-over of unresolved exit restrictions ------------------------
+
+  // The previous school day, so a Monday picks up Saturday's list.
+  const previousSchoolDay = (iso) => {
+    let day = previousIso(iso)
+    for (let guard = 0; guard < 7 && day; guard += 1) {
+      if (isSchoolDay(day)) return day
+      day = previousIso(day)
+    }
+    return day
+  }
+
+  const carriedRow = (record) => ({
+    rollNo: record.rollNo,
+    name: record.name,
+    classLabel: classLabelOf(record.grade, record.section),
+    reason: record.restrictionReason || 'Exit restriction',
+    status: record.resolutionStatus,
+    extraClass: record.extraClassStatus || null,
+    carriedFrom: record.date,
+  })
+
+  // A student whose exit restriction was not resolved (absent, excused, did
+  // not turn up for the extra class, or simply acknowledged) is put on the
+  // next school day's sheet automatically. The coordinator is told why, and
+  // can append another reason from the data-entry pop-up.
+  router.post(
+    '/datasheet/carry-over',
+    api(async (req, res) => {
+      const date = req.body?.date || todayIso()
+      const previous = previousSchoolDay(date)
+
+      const [yesterday, today] = await Promise.all([
+        previous
+          ? DailyRecord.find({
+              date: previous,
+              restrictionType: 'exit',
+              resolutionStatus: { $ne: 'resolved' },
+            })
+              .sort({ grade: 1, section: 1, rollNo: 1 })
+              .lean()
+          : [],
+        DailyRecord.find({ date }).select('rollNo restrictionType restrictionReason').lean(),
+      ])
+
+      const existing = new Map(today.map((row) => [row.rollNo, row]))
+      const items = []
+
+      for (const row of yesterday) {
+        // One carry per day: a row already moved forward is never repeated, so
+        // a coordinator who removes it by hand keeps it removed.
+        if (row.carriedToDate === date) continue
+
+        const current = existing.get(row.rollNo)
+        if (current && current.restrictionType === 'exit') {
+          await DailyRecord.updateOne({ _id: row._id }, { $set: { carriedToDate: date } })
+          continue
+        }
+
+        const student = await Student.findOne({ rollNo: row.rollNo }).lean()
+        if (!student) continue
+
+        const saved = await DailyRecord.findOneAndUpdate(
+          { date, rollNo: row.rollNo },
+          {
+            $set: {
+              restrictionType: 'exit',
+              restrictionReason: row.restrictionReason || 'Exit restriction',
+              restrictionUntilResolved: true,
+              restrictionEndDate: null,
+              pendingSubjects: [],
+              resolutionStatus: 'pending',
+              resolvedOn: null,
+              acknowledgedBy: null,
+              acknowledgedAt: null,
+              uploadAcknowledgedAt: null,
+              uploadAcknowledgedBy: null,
+              extraClassStatus: null,
+              extraClassMarkedAt: null,
+              extraClassMarkedBy: null,
+              carriedToDate: null,
+            },
+            $setOnInsert: insertDefaults(date, student),
+          },
+          { upsert: true, new: true }
+        ).lean()
+
+        await DailyRecord.updateOne({ _id: row._id }, { $set: { carriedToDate: date } })
+        items.push({ ...carriedRow(saved), carriedFrom: previous })
+      }
+
+      // "Add another reason" from the pop-up: appended, never overwritten.
+      const extraReasons = Array.isArray(req.body?.items) ? req.body.items : []
+      for (const update of extraReasons) {
+        const rollNo = String(update.rollNo || '').trim().toUpperCase()
+        const extra = String(update.extraReason || '').trim()
+        if (!rollNo || !extra) continue
+
+        const record = await DailyRecord.findOne({ date, rollNo, restrictionType: 'exit' })
+        if (!record) continue
+        const parts = String(record.restrictionReason || 'Exit restriction')
+          .split(' · ')
+          .map((part) => part.trim())
+          .filter(Boolean)
+        if (parts.some((part) => part.toLowerCase() === extra.toLowerCase())) continue
+        record.restrictionReason = [...parts, extra].join(' · ')
+        await record.save()
+        const listed = items.find((item) => item.rollNo === rollNo)
+        if (listed) listed.reason = record.restrictionReason
+      }
+
+      if (items.length) {
+        await writeAudit(
+          AuditLog,
+          'Exit restrictions carried over',
+          `${items.length} row(s) from ${previous} to ${date}`
+        )
+      }
+
+      res.json({ ok: true, date, previousDate: previous, added: items.length, items })
     })
   )
 

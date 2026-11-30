@@ -30,6 +30,9 @@ const dailyRecordSchema = new mongoose.Schema(
 
     restrictionType: { type: String, enum: ['exit', 'entry', null], default: null },
     restrictionReason: { type: String, default: null },
+    // An unresolved exit restriction carries over to the next school day's
+    // sheet. This records the date it was carried to, so it never carries twice.
+    carriedToDate: { type: String, default: null },
     // Exit restrictions run to a date or stay until they are resolved.
     restrictionEndDate: { type: String, default: null },
     restrictionUntilResolved: { type: Boolean, default: false },
@@ -57,6 +60,16 @@ const dailyRecordSchema = new mongoose.Schema(
     resolvedOn: { type: String, default: null },
     gateExitTime: { type: String, default: null },
     gateVerifiedBy: { type: String, default: null },
+    // The extra class the disciplinary desk runs for students whose exit
+    // restriction the class teacher acknowledged. Turnout is marked by that
+    // desk: attended | missed, null while nobody has marked it yet.
+    extraClassStatus: {
+      type: String,
+      enum: ['attended', 'missed', null],
+      default: null,
+    },
+    extraClassMarkedAt: { type: String, default: null },
+    extraClassMarkedBy: { type: String, default: null },
   },
   { timestamps: true }
 )

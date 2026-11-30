@@ -96,7 +96,7 @@ export function buildAuthRouter({ Student, Section }) {
       }
 
       // Shared desks have no class; show the role's own name on their dashboard.
-      if (role === 'transport') user.name = ROLE_LABELS[role]
+      if (role === 'transport' || role === 'disciplinary') user.name = ROLE_LABELS[role]
 
       if (SECTION_ROLES.includes(role)) {
         const wantedGrade = grade === 'PU2' ? 'PU2' : grade === 'PU1' ? 'PU1' : null
@@ -180,6 +180,10 @@ export function authorize(req, res, next) {
 
   // Super admin manages the same routes as the transport desk. Only the
   // route-management reads and writes are opened here.
+  // The extra class report is the same screen on the admin and super admin
+  // desks.
+  const reportRead = path === '/reports/extra-class'
+
   const superAdminTransport =
     role === 'superadmin' &&
     (path === '/transport/routes' ||
@@ -188,6 +192,10 @@ export function authorize(req, res, next) {
       /^\/transport\/routes\/[^/]+\/students$/.test(path) ||
       /^\/transport\/students\/[^/]+$/.test(path) ||
       /^\/transport\/routes\/[^/]+\/students\/[^/]+$/.test(path))
+
+  // The disciplinary desk only runs the after-school extra class.
+  const disciplinaryDesk =
+    role === 'disciplinary' && path.startsWith('/disciplinary/')
 
   // The teacher and class leader inboxes have the same broadcast and
   // announcement read tracking as the admin desk.
@@ -209,7 +217,8 @@ export function authorize(req, res, next) {
         announcement ||
         archives ||
         superAdminTracking ||
-        superAdminTransport)) ||
+        superAdminTransport ||
+        reportRead)) ||
     (role === 'teacher' &&
       (path.startsWith('/teacher/') || announcement || archives || teacherTracking)) ||
     (role === 'transport' &&
@@ -224,6 +233,7 @@ export function authorize(req, res, next) {
         announcement ||
         archives ||
         leaderTracking)) ||
+    (role === 'disciplinary' && disciplinaryDesk) ||
     (role === 'gate' &&
       (path.startsWith('/gate/') ||
         announcement ||
