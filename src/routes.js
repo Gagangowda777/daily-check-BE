@@ -5992,6 +5992,10 @@ export function buildRecordsRouter({
       // one roster read and two bulk writes instead of a query per student.
       const pending = []
       const alreadyListed = []
+      // Carried on an earlier load and then removed from today's sheet by hand.
+      // The row is not put back on its own, but the pop-up still lists the
+      // student so the coordinator can add them again.
+      const movedForward = []
       for (const row of yesterday) {
         const current = existing.get(row.rollNo)
         // A row already on today's sheet is reported back every time the
@@ -6002,12 +6006,15 @@ export function buildRecordsRouter({
         }
         // One carry per day: a row already moved forward is never repeated, so
         // a coordinator who removes it by hand keeps it removed.
-        if (row.carriedToDate === date) continue
+        if (row.carriedToDate === date) {
+          movedForward.push(row)
+          continue
+        }
         pending.push(row)
       }
 
       const rollNos = [
-        ...new Set([...pending, ...alreadyListed].map((row) => row.rollNo)),
+        ...new Set([...pending, ...alreadyListed, ...movedForward].map((row) => row.rollNo)),
       ]
       const students = rollNos.length
         ? await Student.find({ rollNo: { $in: rollNos } })
@@ -6015,6 +6022,28 @@ export function buildRecordsRouter({
             .lean()
         : []
       const studentMap = new Map(students.map((student) => [student.rollNo, student]))
+
+      // What puts yesterday's restriction on today's sheet as a fresh row.
+      const carriedFields = (row, student) => ({
+        $set: {
+          restrictionType: 'exit',
+          restrictionReason: row.restrictionReason || 'Exit restriction',
+          restrictionUntilResolved: true,
+          restrictionEndDate: null,
+          pendingSubjects: [],
+          resolutionStatus: 'pending',
+          resolvedOn: null,
+          acknowledgedBy: null,
+          acknowledgedAt: null,
+          uploadAcknowledgedAt: null,
+          uploadAcknowledgedBy: null,
+          extraClassStatus: null,
+          extraClassMarkedAt: null,
+          extraClassMarkedBy: null,
+          carriedToDate: null,
+        },
+        $setOnInsert: insertDefaults(date, student),
+      })
 
       const carryOps = []
       const markOps = alreadyListed.map((row) => ({
@@ -6030,26 +6059,7 @@ export function buildRecordsRouter({
         carryOps.push({
           updateOne: {
             filter: { date, rollNo: row.rollNo },
-            update: {
-              $set: {
-                restrictionType: 'exit',
-                restrictionReason: row.restrictionReason || 'Exit restriction',
-                restrictionUntilResolved: true,
-                restrictionEndDate: null,
-                pendingSubjects: [],
-                resolutionStatus: 'pending',
-                resolvedOn: null,
-                acknowledgedBy: null,
-                acknowledgedAt: null,
-                uploadAcknowledgedAt: null,
-                uploadAcknowledgedBy: null,
-                extraClassStatus: null,
-                extraClassMarkedAt: null,
-                extraClassMarkedBy: null,
-                carriedToDate: null,
-              },
-              $setOnInsert: insertDefaults(date, student),
-            },
+            update: carriedFields(row, student),
             upsert: true,
           },
         })
@@ -6059,8 +6069,13 @@ export function buildRecordsRouter({
       }
 
       // Every student who did not serve yesterday's extra class is reported,
-      // whether the row was carried over on this load or by an earlier one.
-      const reported = new Set([...pending, ...alreadyListed].map((row) => row.rollNo))
+      // whether their row is on today's sheet, was carried over on this load,
+      // or is not on it at all.
+      const listedSet = new Set(alreadyListed.map((row) => row.rollNo))
+      const removedSet = new Set(movedForward.map((row) => row.rollNo))
+      const reported = new Set(
+        [...pending, ...alreadyListed, ...movedForward].map((row) => row.rollNo)
+      )
       for (const row of yesterday) {
         if (!reported.has(row.rollNo)) continue
         const student = studentMap.get(row.rollNo)
@@ -6073,6 +6088,8 @@ export function buildRecordsRouter({
           status: row.resolutionStatus || 'pending',
           extraClass: row.extraClassStatus || null,
           carriedFrom: previous,
+          onTodaySheet: listedSet.has(row.rollNo),
+          removed: removedSet.has(row.rollNo),
         })
       }
 
@@ -6080,6 +6097,36 @@ export function buildRecordsRouter({
       // failed write can never lose a carry.
       await bulkWriteSafe(DailyRecord, carryOps)
       await bulkWriteSafe(DailyRecord, markOps)
+
+      // Ticking a student in the pop-up puts that row back on today's sheet,
+      // even when an earlier load carried it and the row was later removed.
+      const adds = (Array.isArray(req.body?.items) ? req.body.items : [])
+        .filter((update) => update?.add)
+        .map((update) => String(update.rollNo || '').trim().toUpperCase())
+        .filter(Boolean)
+
+      if (adds.length) {
+        const wanted = new Set(adds)
+        const picks = yesterday.filter((row) => wanted.has(row.rollNo))
+        const addOps = []
+        for (const row of picks) {
+          const student = studentMap.get(row.rollNo)
+          if (!student) continue
+          addOps.push({
+            updateOne: {
+              filter: { date, rollNo: row.rollNo },
+              update: carriedFields(row, student),
+              upsert: true,
+            },
+          })
+        }
+        await bulkWriteSafe(DailyRecord, addOps)
+        await writeAudit(
+          AuditLog,
+          'Exit restrictions added from yesterday',
+          `${addOps.length} row(s) from ${previous} to ${date}`
+        )
+      }
 
       // "Add another reason" from the pop-up: appended, never overwritten.
       const extraReasons = (Array.isArray(req.body?.items) ? req.body.items : [])
