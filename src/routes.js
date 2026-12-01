@@ -6473,7 +6473,7 @@ export function buildRecordsRouter({
 
       // The super admin can forgive NCs student by student. A student may
       // carry more than one, so each entry names the student and the amount.
-      const ncCount = doc.ncCount ?? null
+      const ncCount = doc?.ncCount ?? null
       const legacyRollNos = Array.isArray(req.body?.reduceRollNos) ? req.body.reduceRollNos : []
       const rawReductions = Array.isArray(req.body?.reduceNcs)
         ? req.body.reduceNcs
