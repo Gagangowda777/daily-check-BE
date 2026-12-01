@@ -3682,13 +3682,38 @@ export function buildRecordsRouter({
         }
       )
 
+      // An absent student did not serve their exit restriction either, so the
+      // admin data sheet follows the attendance instead of asking again. A
+      // restriction already resolved for the day is left as it is.
+      let exitAbsent = false
+      if (status === 'absent') {
+        const exitRow = await DailyRecord.updateOne(
+          {
+            date,
+            grade,
+            section,
+            rollNo,
+            restrictionType: 'exit',
+            resolutionStatus: { $ne: 'resolved' },
+          },
+          {
+            $set: {
+              resolutionStatus: 'absent',
+              resolutionNote: 'Marked absent in attendance by the class teacher',
+              resolvedOn: null,
+            },
+          }
+        )
+        exitAbsent = (exitRow.modifiedCount || 0) > 0
+      }
+
       const teacher = await teacherOf(grade, section)
       await writeAudit(
         AuditLog,
         'Attendance marked',
         `${rollNo} ${status}${withNc ? ` with ${ncCount} NC(s): ${ncReason}` : ''} by ${teacher} (${section})`
       )
-      res.json({ ok: true, rollNo, attendance: status, ncFlag: withNc, ncCount })
+      res.json({ ok: true, rollNo, attendance: status, ncFlag: withNc, ncCount, exitAbsent })
     })
   )
 
