@@ -5968,19 +5968,22 @@ export function buildRecordsRouter({
       const pending = []
       const alreadyListed = []
       for (const row of yesterday) {
-        // One carry per day: a row already moved forward is never repeated, so
-        // a coordinator who removes it by hand keeps it removed.
-        if (row.carriedToDate === date) continue
-
         const current = existing.get(row.rollNo)
+        // A row already on today's sheet is reported back every time the
+        // coordinator opens the day, not only on the first load.
         if (current && current.restrictionType === 'exit') {
           alreadyListed.push(row)
           continue
         }
+        // One carry per day: a row already moved forward is never repeated, so
+        // a coordinator who removes it by hand keeps it removed.
+        if (row.carriedToDate === date) continue
         pending.push(row)
       }
 
-      const rollNos = [...new Set(pending.map((row) => row.rollNo))]
+      const rollNos = [
+        ...new Set([...pending, ...alreadyListed].map((row) => row.rollNo)),
+      ]
       const students = rollNos.length
         ? await Student.find({ rollNo: { $in: rollNos } })
             .select('_id rollNo name grade section busRoute')
@@ -6028,13 +6031,22 @@ export function buildRecordsRouter({
         markOps.push({
           updateOne: { filter: { _id: row._id }, update: { $set: { carriedToDate: date } } },
         })
+      }
+
+      // Every student who did not serve yesterday's extra class is reported,
+      // whether the row was carried over on this load or by an earlier one.
+      const reported = new Set([...pending, ...alreadyListed].map((row) => row.rollNo))
+      for (const row of yesterday) {
+        if (!reported.has(row.rollNo)) continue
+        const student = studentMap.get(row.rollNo)
+        if (!student) continue
         items.push({
           rollNo: row.rollNo,
           name: student.name,
           classLabel: classLabelOf(student.grade, student.section),
           reason: row.restrictionReason || 'Exit restriction',
-          status: 'pending',
-          extraClass: null,
+          status: row.resolutionStatus || 'pending',
+          extraClass: row.extraClassStatus || null,
           carriedFrom: previous,
         })
       }
@@ -6092,7 +6104,7 @@ export function buildRecordsRouter({
         )
       }
 
-      res.json({ ok: true, date, previousDate: previous, added: items.length, items })
+      res.json({ ok: true, date, previousDate: previous, added: carryOps.length, items })
     })
   )
 
