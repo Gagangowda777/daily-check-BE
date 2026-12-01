@@ -6333,7 +6333,12 @@ export function buildRecordsRouter({
         ].sort((a, b) => a.rollNo.localeCompare(b.rollNo))
 
         const uploaded = adminRows.length
-        const acknowledged = Boolean(doc?.adminAcknowledgedAt) && (doc?.adminAcknowledgedCount || 0) === uploaded
+        // The class teacher acknowledges the upload by setting a status on every
+        // row; a row still on "pending" means the section is not ready yet.
+        const pendingRows = adminRows.filter(
+          (row) => (row.status || 'pending') === 'pending'
+        ).length
+        const acknowledged = uploaded > 0 && pendingRows === 0
 
         // Collect ncStudents from attendance ncFlag as well as coordinator rows mentioning NCs
         const ncStudentMap = new Map()
@@ -6383,6 +6388,7 @@ export function buildRecordsRouter({
           teacher: teacherBySection.get(`${grade}:${section}`) || null,
           adminRows,
           rowCount: uploaded,
+          pendingRows,
           teacherAcknowledged: acknowledged,
           acknowledgedAt: doc?.adminAcknowledgedAt || null,
           acknowledgedBy: doc?.adminAcknowledgedBy || null,
@@ -6400,9 +6406,9 @@ export function buildRecordsRouter({
           finalNote: doc?.finalNote || null,
           ncDeducted: doc?.ncDeducted || 0,
           ncReducedRollNos: doc?.ncReducedRollNos || [],
-          // The class teacher no longer announces or acknowledges the upload,
-          // so a section is ready as soon as the coordinator has uploaded it.
-          ready: uploaded > 0,
+          // Ready for the super admin once the class teacher has set a status
+          // on every uploaded row.
+          ready: uploaded > 0 && acknowledged,
         }
       })
 
@@ -6447,6 +6453,23 @@ export function buildRecordsRouter({
         restrictionType: { $in: ['exit', 'entry'] },
       })
       if (uploaded === 0) throw httpError(400, 'Nothing was uploaded for this section today.')
+
+      // The class teacher acknowledges the upload by setting a status on every
+      // row; until then there is nothing final to approve.
+      const pendingRows = await DailyRecord.countDocuments({
+        date,
+        grade,
+        section,
+        restrictionType: { $in: ['exit', 'entry'] },
+        resolutionStatus: 'pending',
+        handover: { $ne: true },
+      })
+      if (pendingRows > 0) {
+        throw httpError(
+          400,
+          `The class teacher still has ${pendingRows} row(s) pending for this section.`
+        )
+      }
 
       // The super admin can forgive NCs student by student. A student may
       // carry more than one, so each entry names the student and the amount.
