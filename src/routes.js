@@ -6353,7 +6353,9 @@ export function buildRecordsRouter({
           finalNote: doc?.finalNote || null,
           ncDeducted: doc?.ncDeducted || 0,
           ncReducedRollNos: doc?.ncReducedRollNos || [],
-          ready: uploaded > 0 && acknowledged,
+          // The class teacher no longer announces or acknowledges the upload,
+          // so a section is ready as soon as the coordinator has uploaded it.
+          ready: uploaded > 0,
         }
       })
 
@@ -6370,7 +6372,6 @@ export function buildRecordsRouter({
         summary: {
           total: sectionRows.length,
           withUploads: sectionRows.filter((row) => row.rowCount > 0).length,
-          awaitingTeacher: sectionRows.filter((row) => row.rowCount > 0 && !row.teacherAcknowledged).length,
           ready: sectionRows.filter((row) => row.ready && row.finalStatus !== 'approved').length,
           approved: sectionRows.filter((row) => row.finalStatus === 'approved').length,
           ncDeducted: sectionRows.reduce((sum, row) => sum + (row.ncDeducted || 0), 0),
@@ -6388,10 +6389,7 @@ export function buildRecordsRouter({
       const date = req.body?.date || todayIso()
 
       const doc = await EntrySection.findOne({ date, grade, section }).lean()
-      if (!doc?.adminAcknowledgedAt) {
-        throw httpError(400, 'The class teacher has not acknowledged the upload yet.')
-      }
-      if (doc.finalStatus === 'approved') {
+      if (doc?.finalStatus === 'approved') {
         throw httpError(400, 'This section is already approved for today.')
       }
 
@@ -6402,9 +6400,6 @@ export function buildRecordsRouter({
         restrictionType: { $in: ['exit', 'entry'] },
       })
       if (uploaded === 0) throw httpError(400, 'Nothing was uploaded for this section today.')
-      if ((doc.adminAcknowledgedCount || 0) !== uploaded) {
-        throw httpError(400, 'The class teacher must acknowledge the latest upload before approval.')
-      }
 
       // The super admin can forgive NCs student by student. A student may
       // carry more than one, so each entry names the student and the amount.
