@@ -6428,6 +6428,26 @@ export function buildRecordsRouter({
         )
       }
 
+      // Unticking a student in the pop-up takes their exit row off today's
+      // sheet, so the coordinator can drop a carry that should not stand.
+      const removes = (Array.isArray(req.body?.items) ? req.body.items : [])
+        .filter((update) => update?.remove)
+        .map((update) => String(update.rollNo || '').trim().toUpperCase())
+        .filter(Boolean)
+
+      if (removes.length) {
+        const dropped = await DailyRecord.deleteMany({
+          date,
+          rollNo: { $in: [...new Set(removes)] },
+          restrictionType: 'exit',
+        })
+        await writeAudit(
+          AuditLog,
+          'Exit restrictions taken off the sheet',
+          `${dropped.deletedCount} row(s) removed from ${date}`
+        )
+      }
+
       // "Add another reason" from the pop-up: appended, never overwritten.
       const extraReasons = (Array.isArray(req.body?.items) ? req.body.items : [])
         .map((update) => ({
@@ -6476,7 +6496,14 @@ export function buildRecordsRouter({
         )
       }
 
-      res.json({ ok: true, date, previousDate: previous, added: carryOps.length, items })
+      res.json({
+        ok: true,
+        date,
+        previousDate: previous,
+        added: adds.length,
+        removed: removes.length,
+        items,
+      })
     })
   )
 
