@@ -28,15 +28,6 @@ const DEFAULT_SETTINGS = {
   routeSchedules: {},
 }
 
-const parseNcCountFromDetail = (detail) => {
-  const match = String(detail || '').match(/(?:crossed\s*(\d+)|(\d+))\s*nc/i)
-  if (match) {
-    const num = Number(match[1] || match[2])
-    return Number.isFinite(num) && num > 0 ? num : 3
-  }
-  return /nc/i.test(String(detail || '')) ? 3 : 0
-}
-
 const HANDOVER_OUTCOMES = {
   cleared: { label: 'Cleared & Sent to Class', status: 'resolved' },
   'sent-home': { label: 'Sent Home', status: 'excused' },
@@ -3136,15 +3127,36 @@ export function buildRecordsRouter({
           uploadAcknowledgedAt: record.uploadAcknowledgedAt || null,
         }))
 
+      // An NC nobody reduced follows the student: every earlier standing NC is
+      // added to today's count, so the sheet and the tracker agree.
+      const carriedRows = await DailyRecord.aggregate([
+        { $match: { grade, section, date: { $lt: date }, ncCount: { $gt: 0 } } },
+        { $sort: { date: 1 } },
+        {
+          $group: {
+            _id: '$rollNo',
+            count: { $sum: '$ncCount' },
+            reason: { $last: '$ncReason' },
+          },
+        },
+      ])
+      const carriedByRoll = new Map(carriedRows.map((row) => [row._id, row]))
+
       const attendance = records
-        .map((record) => ({
-          rollNo: record.rollNo,
-          name: record.name,
-          attendance: record.attendance,
-          ncFlag: Boolean(record.ncFlag),
-          ncCount: Number(record.ncCount) || (record.ncFlag ? 1 : 0),
-          ncReason: record.ncReason || null,
-        }))
+        .map((record) => {
+          const carried = carriedByRoll.get(record.rollNo)
+          const carriedCount = Number(carried?.count) || 0
+          const ownCount = Number(record.ncCount) || (record.ncFlag ? 1 : 0)
+          return {
+            rollNo: record.rollNo,
+            name: record.name,
+            attendance: record.attendance,
+            ncFlag: Boolean(record.ncFlag) || carriedCount > 0,
+            ncCount: ownCount + carriedCount,
+            ncReason: record.ncReason || carried?.reason || null,
+            ncCarried: carriedCount,
+          }
+        })
         .sort((a, b) => a.rollNo.localeCompare(b.rollNo))
 
       const attendanceSummary = {
@@ -3605,8 +3617,8 @@ export function buildRecordsRouter({
       const { grade, section } = needSection(req.body || {})
       const date = req.body?.date || todayIso()
       const count = Number(req.body?.count)
-      if (!Number.isFinite(count) || count < 0 || count > 999) {
-        throw httpError(400, 'Enter an NC count between 0 and 999.')
+      if (!Number.isFinite(count) || count < 0) {
+        throw httpError(400, 'Enter the NC count.')
       }
 
       await EntrySection.findOneAndUpdate(
@@ -3703,7 +3715,7 @@ export function buildRecordsRouter({
       const ncCount =
         nc && status === 'late'
           ? Number.isFinite(rawNcCount) && rawNcCount > 0
-            ? Math.min(99, Math.round(rawNcCount))
+            ? Math.round(rawNcCount)
             : 1
           : 0
       const withNc = ncCount > 0
@@ -6438,36 +6450,26 @@ export function buildRecordsRouter({
         const exit = mine.filter((row) => row.restrictionType === 'exit')
         const entry = mine.filter((row) => row.restrictionType === 'entry')
         const adminRows = [
-          ...exit.map((row) => {
-            const parsedCount = parseNcCountFromDetail(row.restrictionReason)
-            const isNc = Boolean(row.ncFlag) || parsedCount > 0
-            const count = Number(row.ncCount) || (row.ncFlag ? 1 : parsedCount || 0)
-            return {
-              type: 'exit',
-              rollNo: row.rollNo,
-              name: row.name,
-              detail: row.restrictionReason || 'Exit restriction',
-              status: row.resolutionStatus,
-              ncFlag: isNc,
-              ncCount: count,
-              ncReason: row.ncReason || (parsedCount > 0 ? row.restrictionReason : null),
-            }
-          }),
-          ...entry.map((row) => {
-            const parsedCount = parseNcCountFromDetail(row.restrictionReason)
-            const isNc = Boolean(row.ncFlag) || parsedCount > 0
-            const count = Number(row.ncCount) || (row.ncFlag ? 1 : parsedCount || 0)
-            return {
-              type: 'entry',
-              rollNo: row.rollNo,
-              name: row.name,
-              detail: (row.pendingSubjects || []).join(', ') || row.restrictionReason || 'All subjects',
-              status: row.handover ? 'handed over' : row.resolutionStatus,
-              ncFlag: isNc,
-              ncCount: count,
-              ncReason: row.ncReason || (parsedCount > 0 ? row.restrictionReason : null),
-            }
-          }),
+          ...exit.map((row) => ({
+            type: 'exit',
+            rollNo: row.rollNo,
+            name: row.name,
+            detail: row.restrictionReason || 'Exit restriction',
+            status: row.resolutionStatus,
+            ncFlag: Boolean(row.ncFlag),
+            ncCount: Number(row.ncCount) || (row.ncFlag ? 1 : 0),
+            ncReason: row.ncReason || null,
+          })),
+          ...entry.map((row) => ({
+            type: 'entry',
+            rollNo: row.rollNo,
+            name: row.name,
+            detail: (row.pendingSubjects || []).join(', ') || row.restrictionReason || 'All subjects',
+            status: row.handover ? 'handed over' : row.resolutionStatus,
+            ncFlag: Boolean(row.ncFlag),
+            ncCount: Number(row.ncCount) || (row.ncFlag ? 1 : 0),
+            ncReason: row.ncReason || null,
+          })),
         ].sort((a, b) => a.rollNo.localeCompare(b.rollNo))
 
         const uploaded = adminRows.length
@@ -6515,7 +6517,17 @@ export function buildRecordsRouter({
         }
         const ncStudents = [...ncStudentMap.values()]
 
-        const effectiveNcCount = doc?.ncCount ?? snc?.count ?? null
+        // An NC that nobody reduced still stands, so the section figure has to
+        // include every carried NC, not only the ones recorded today.
+        const outstandingNcCount = ncStudents.reduce(
+          (sum, student) => sum + (Number(student.count) || 0),
+          0
+        )
+        const recordedNcCount = doc?.ncCount ?? snc?.count ?? null
+        const effectiveNcCount =
+          recordedNcCount === null && outstandingNcCount === 0
+            ? null
+            : Math.max(Number(recordedNcCount) || 0, outstandingNcCount)
         const effectiveUpdatedInNe = Boolean(doc?.updatedInNe || snc?.updatedInNe)
 
         return {
@@ -6659,12 +6671,6 @@ export function buildRecordsRouter({
           }
         }
         reduceCount = reductions.reduce((sum, item) => sum + item.count, 0)
-        if (ncCount !== null && reduceCount > ncCount) {
-          throw httpError(
-            400,
-            `Only ${ncCount} NC(s) are recorded, so ${reduceCount} cannot be reduced.`
-          )
-        }
 
         for (const { rollNo, count } of reductions) {
           await reduceStudentNc({ date, grade, section, rollNo, count })
