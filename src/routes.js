@@ -4,6 +4,7 @@ import { ensureDay } from './day.js'
 import { uploadAudio, uploadImage } from './cloudinary.js'
 import { inboxFileUrl, saveInboxFile } from './fileStore.js'
 import ArchivePhoto from './models/ArchivePhoto.js'
+import BroadcastProof from './models/BroadcastProof.js'
 import ClassUpload from './models/ClassUpload.js'
 import DayArchive from './models/DayArchive.js'
 import {
@@ -423,6 +424,110 @@ export function buildRecordsRouter({
           by: doc.uploadedBy,
         },
       })
+    })
+  )
+
+  // Every class leader uploads one photo and one screenshot of the broadcast
+  // thread each school day. The dashboards that show broadcasts read them
+  // here; the files are deleted after 30 days and the message stays.
+  const proofSlotOut = (slot) =>
+    slot?.url ? { url: slot.url, at: istClock(slot.at), by: slot.by || null } : null
+
+  const broadcastProofOut = (doc) => ({
+    id: String(doc._id),
+    date: doc.date,
+    grade: doc.grade,
+    section: doc.section,
+    label: doc.label,
+    photo: proofSlotOut(doc.photo),
+    screenshot: proofSlotOut(doc.screenshot),
+  })
+
+  // A photo taken with the camera or picked from the device arrives as a data
+  // URL; only the Cloudinary address is kept.
+  const readImageDataUrl = (value) => {
+    const match = String(value || '').match(
+      /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
+    )
+    if (!match) return null
+    const mime =
+      match[1] === 'png'
+        ? 'image/png'
+        : match[1] === 'webp'
+          ? 'image/webp'
+          : match[1] === 'gif'
+            ? 'image/gif'
+            : 'image/jpeg'
+    return { bytes: Buffer.from(match[2], 'base64'), mime }
+  }
+
+  router.get(
+    '/broadcast/proofs',
+    api(async (req, res) => {
+      const date = String(req.query.date || '').trim() || todayIso()
+      const docs = await BroadcastProof.find({ date }).sort({ label: 1 }).lean()
+      const leader = req.user?.role === 'leader' && req.user.grade ? req.user : null
+      res.json({
+        date,
+        proofs: docs.map(broadcastProofOut),
+        mine: leader ? classLabelOf(leader.grade, leader.section) : null,
+      })
+    })
+  )
+
+  router.post(
+    '/leader/broadcast-proof',
+    api(async (req, res) => {
+      const user = req.user || {}
+      if (user.role !== 'leader') {
+        throw httpError(403, 'Only the class leader uploads the broadcast proof.')
+      }
+
+      const kind = req.body?.kind === 'screenshot' ? 'screenshot' : req.body?.kind === 'photo' ? 'photo' : null
+      if (!kind) throw httpError(400, 'Choose whether this is the photo or the screenshot.')
+
+      const image = readImageDataUrl(req.body?.image)
+      if (!image) throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+      if (image.bytes.length > 6 * 1024 * 1024) {
+        throw httpError(413, 'That image is too large. Choose another one.')
+      }
+
+      const date = todayIso()
+      const label = classLabelOf(user.grade, user.section)
+      const upload = await uploadImage(image.bytes, {
+        folder: 'daily-check/broadcast-proofs',
+        publicId: `broadcast-${date}-${user.grade}-${user.section}-${kind}`,
+        mime: image.mime,
+        overwrite: true,
+      })
+
+      const doc = await BroadcastProof.findOneAndUpdate(
+        { date, grade: user.grade, section: user.section },
+        {
+          $set: {
+            label,
+            [kind]: {
+              url: upload.url,
+              publicId: upload.publicId,
+              bytes: upload.bytes,
+              at: new Date(),
+              by: user.name || 'Class Leader',
+            },
+            uploadedBy: user.name || 'Class Leader',
+            uploadedByEmail: user.email || null,
+          },
+          $setOnInsert: { date, grade: user.grade, section: user.section },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      ).lean()
+
+      await writeAudit(
+        AuditLog,
+        kind === 'photo' ? 'Broadcast photo uploaded' : 'Broadcast screenshot uploaded',
+        `${label}: ${date} · ${upload.url}`
+      )
+
+      res.status(201).json({ ok: true, proof: broadcastProofOut(doc) })
     })
   )
 
@@ -2602,18 +2707,6 @@ export function buildRecordsRouter({
       prefix: 'class',
       noun: 'class picture',
       audit: 'Class picture uploaded',
-    })
-  )
-
-  router.post(
-    '/leader/messages/:id/screenshot',
-    classUploadRoute({
-      type: 'broadcast',
-      kind: 'screenshot',
-      folder: 'daily-check/class-screenshots',
-      prefix: 'shot',
-      noun: 'screenshot',
-      audit: 'Class screenshot uploaded',
     })
   )
 

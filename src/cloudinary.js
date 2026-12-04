@@ -68,6 +68,33 @@ export async function uploadImage(
   return { url: payload.secure_url, publicId: payload.public_id, bytes: buffer.length }
 }
 
+// The broadcast proofs are removed from Cloudinary once they are older than the
+// retention window, so only the address is ever kept in Mongo.
+export async function deleteImage(publicId) {
+  const config = cloudinaryConfig()
+  if (!config || !publicId) return false
+
+  const timestamp = Math.round(Date.now() / 1000)
+  const toSign = `public_id=${publicId}&timestamp=${timestamp}`
+  const signature = crypto.createHash('sha1').update(`${toSign}${config.apiSecret}`).digest('hex')
+
+  const form = new FormData()
+  form.append('public_id', publicId)
+  form.append('api_key', config.apiKey)
+  form.append('timestamp', String(timestamp))
+  form.append('signature', signature)
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${config.cloudName}/image/destroy`,
+    { method: 'POST', body: form }
+  )
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    throw new Error(payload.error?.message || `Cloudinary rejected the delete (${response.status})`)
+  }
+  return payload.result === 'ok' || payload.result === 'not found'
+}
+
 const AUDIO_EXTENSION = {
   'audio/webm': 'webm',
   'audio/ogg': 'ogg',

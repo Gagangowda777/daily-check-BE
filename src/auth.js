@@ -173,6 +173,10 @@ export function authorize(req, res, next) {
   // The class leader also posts their own proof photo against an archived day.
   const archives = path === '/archives' || path.startsWith('/archives/')
 
+  // The daily broadcast photo and screenshot are read by every dashboard that
+  // shows broadcasts; only the class leader uploads them.
+  const broadcastProof = path === '/broadcast/proofs' || path === '/leader/broadcast-proof'
+
   // The super admin inbox shows the admin desk's read tracking for every
   // broadcast and announcement, so it reads the same sources and sheet.
   const superAdminTracking =
@@ -216,28 +220,37 @@ export function authorize(req, res, next) {
       (path.startsWith('/superadmin/') ||
         announcement ||
         archives ||
+        broadcastProof ||
         superAdminTracking ||
         superAdminTransport ||
         reportRead)) ||
     (role === 'teacher' &&
-      (path.startsWith('/teacher/') || announcement || archives || teacherTracking)) ||
+      (path.startsWith('/teacher/') ||
+        announcement ||
+        archives ||
+        broadcastProof ||
+        teacherTracking)) ||
     (role === 'transport' &&
       (path.startsWith('/transport/') ||
         announcement ||
         archives ||
+        broadcastProof ||
         transportAnnouncementTracking)) ||
-    // The class leader posts the announcement photos every dashboard reads.
+    // The class leader posts the announcement photos and the daily broadcast
+    // proof every dashboard reads.
     (role === 'leader' &&
       (path.startsWith('/leader/') ||
         path === '/inbox' ||
         announcement ||
         archives ||
+        broadcastProof ||
         leaderTracking)) ||
     (role === 'disciplinary' && disciplinaryDesk) ||
     (role === 'gate' &&
       (path.startsWith('/gate/') ||
         announcement ||
         archives ||
+        broadcastProof ||
         path === '/students/search' ||
         /^\/students\/[A-Za-z0-9_-]+$/.test(path)))
 
