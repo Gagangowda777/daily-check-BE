@@ -1053,6 +1053,53 @@ export function buildRecordsRouter({
     })
   )
 
+  // The roster screen lists students with a search, class filter and paging.
+  router.get(
+    '/students',
+    api(async (req, res) => {
+      const search = String(req.query.q || '').trim()
+      const grade = req.query.grade && req.query.grade !== 'ALL' ? String(req.query.grade) : ''
+      const section =
+        req.query.section && req.query.section !== 'ALL'
+          ? String(req.query.section).trim().toUpperCase()
+          : ''
+      const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 40))
+      const offset = Math.max(0, Number(req.query.offset) || 0)
+
+      const filter = {}
+      if (grade) filter.grade = grade === 'PU2' ? 'PU2' : 'PU1'
+      if (section) filter.section = section
+      if (search) {
+        const rx = new RegExp(escapeRegex(search), 'i')
+        filter.$or = [{ rollNo: rx }, { name: rx }]
+      }
+
+      const [rows, total, byGrade, bySection] = await Promise.all([
+        Student.find(filter)
+          .sort({ grade: 1, section: 1, rollNo: 1 })
+          .skip(offset)
+          .limit(limit)
+          .select('rollNo name grade section busRoute')
+          .lean(),
+        Student.countDocuments(filter),
+        Student.aggregate([{ $group: { _id: '$grade', count: { $sum: 1 } } }]),
+        Student.aggregate([
+          { $group: { _id: { grade: '$grade', section: '$section' } } },
+          { $count: 'sections' },
+        ]),
+      ])
+
+      res.json({
+        rows,
+        total,
+        offset,
+        limit,
+        counts: Object.fromEntries(byGrade.map((row) => [row._id, row.count])),
+        sections: bySection[0]?.sections || 0,
+      })
+    })
+  )
+
   router.post(
     '/students',
     api(async (req, res) => {
@@ -1112,9 +1159,8 @@ export function buildRecordsRouter({
 
       const day = todayIso()
       const studentOps = []
-      const dailyOps = []
+      const accepted = []
       const errors = []
-      let successCount = 0
 
       for (const row of rows) {
         const rollNo = row.rollNo ? String(row.rollNo).trim().toUpperCase() : ''
@@ -1159,19 +1205,37 @@ export function buildRecordsRouter({
           },
         })
 
-        dailyOps.push({
+        accepted.push({ rollNo, name, grade, section, busRoute })
+      }
+
+      const successCount = accepted.length
+
+      if (studentOps.length > 0) {
+        await Student.bulkWrite(studentOps, { ordered: false })
+
+        // Today's rows carry the student id: the (date, student) unique index
+        // rejects a second row with an empty id for the same day.
+        const ids = new Map(
+          (
+            await Student.find({ rollNo: { $in: accepted.map((row) => row.rollNo) } })
+              .select('rollNo')
+              .lean()
+          ).map((student) => [student.rollNo, student._id])
+        )
+        const dailyOps = accepted.map((row) => ({
           updateOne: {
-            filter: { date: day, rollNo },
+            filter: { date: day, rollNo: row.rollNo },
             update: {
               $set: {
-                name,
-                grade,
-                section,
-                busRoute,
+                name: row.name,
+                grade: row.grade,
+                section: row.section,
+                busRoute: row.busRoute,
               },
               $setOnInsert: {
                 date: day,
-                rollNo,
+                student: ids.get(row.rollNo),
+                rollNo: row.rollNo,
                 attendance: 'present',
                 busLate: false,
                 rider: true,
@@ -1179,13 +1243,10 @@ export function buildRecordsRouter({
             },
             upsert: true,
           },
-        })
-        successCount += 1
-      }
-
-      if (studentOps.length > 0) {
-        await Student.bulkWrite(studentOps, { ordered: false })
-        await DailyRecord.bulkWrite(dailyOps, { ordered: false })
+        }))
+        if (dailyOps.length > 0) {
+          await DailyRecord.bulkWrite(dailyOps, { ordered: false })
+        }
         // A route in this upload must appear on the transport log the same day.
         await syncRouteLogs(
           day,
@@ -1229,6 +1290,25 @@ export function buildRecordsRouter({
 
       await writeAudit(AuditLog, 'Student updated', `${rollNo}: ${student.name}`)
       res.json({ ok: true, student })
+    })
+  )
+
+  // Removing a student also removes their dated rows; nothing should keep
+  // pointing at a roll number that is no longer on the roster.
+  router.delete(
+    '/students/:rollNo',
+    api(async (req, res) => {
+      const rollNo = String(req.params.rollNo).trim().toUpperCase()
+      const student = await Student.findOneAndDelete({ rollNo }).lean()
+      if (!student) throw httpError(404, `Student with roll number "${rollNo}" not found.`)
+
+      const removed = await DailyRecord.deleteMany({ rollNo })
+      await writeAudit(
+        AuditLog,
+        'Student deleted',
+        `${rollNo}: ${student.name} (${student.grade}/${student.section}) · ${removed.deletedCount} day row(s) removed`
+      )
+      res.json({ ok: true, deleted: true, rows: removed.deletedCount })
     })
   )
 

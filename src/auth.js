@@ -180,6 +180,13 @@ export function authorize(req, res, next) {
   // desks.
   const reportRead = path === '/reports/extra-class'
 
+  // Student management on the super admin desk reads and writes the roster.
+  const superAdminRoster =
+    role === 'superadmin' &&
+    (path === '/students' ||
+      path === '/students/bulk' ||
+      /^\/students\/[A-Za-z0-9_-]+$/.test(path))
+
   const superAdminTransport =
     role === 'superadmin' &&
     (path === '/transport/routes' ||
@@ -213,6 +220,7 @@ export function authorize(req, res, next) {
         announcement ||
         superAdminTracking ||
         superAdminTransport ||
+        superAdminRoster ||
         reportRead)) ||
     (role === 'teacher' &&
       (path.startsWith('/teacher/') ||
