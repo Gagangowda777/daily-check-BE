@@ -4,7 +4,6 @@ import { ensureDay } from './day.js'
 import { uploadAudio, uploadImage } from './cloudinary.js'
 import { inboxFileUrl, saveInboxFile } from './fileStore.js'
 import ArchivePhoto from './models/ArchivePhoto.js'
-import BroadcastProof from './models/BroadcastProof.js'
 import ClassUpload from './models/ClassUpload.js'
 import DayArchive from './models/DayArchive.js'
 import {
@@ -252,6 +251,7 @@ export function buildRecordsRouter({
 
   const announcementOut = (doc, viewer = '') => ({
     id: String(doc._id),
+    kind: doc.kind || 'announcement',
     title: doc.title || '',
     caption: doc.caption || '',
     photoUrl: doc.photoUrl || null,
@@ -427,119 +427,19 @@ export function buildRecordsRouter({
     })
   )
 
-  // Every class leader uploads one photo and one screenshot of the broadcast
-  // thread each school day. The dashboards that show broadcasts read them
-  // here; the files are deleted after 30 days and the message stays.
-  const proofSlotOut = (slot) =>
-    slot?.url ? { url: slot.url, at: istClock(slot.at), by: slot.by || null } : null
-
-  const broadcastProofOut = (doc) => ({
-    id: String(doc._id),
-    date: doc.date,
-    grade: doc.grade,
-    section: doc.section,
-    label: doc.label,
-    photo: proofSlotOut(doc.photo),
-    screenshot: proofSlotOut(doc.screenshot),
-  })
-
-  // A photo taken with the camera or picked from the device arrives as a data
-  // URL; only the Cloudinary address is kept.
-  const readImageDataUrl = (value) => {
-    const match = String(value || '').match(
-      /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
-    )
-    if (!match) return null
-    const mime =
-      match[1] === 'png'
-        ? 'image/png'
-        : match[1] === 'webp'
-          ? 'image/webp'
-          : match[1] === 'gif'
-            ? 'image/gif'
-            : 'image/jpeg'
-    return { bytes: Buffer.from(match[2], 'base64'), mime }
-  }
-
-  router.get(
-    '/broadcast/proofs',
-    api(async (req, res) => {
-      const date = String(req.query.date || '').trim() || todayIso()
-      const docs = await BroadcastProof.find({ date }).sort({ label: 1 }).lean()
-      const leader = req.user?.role === 'leader' && req.user.grade ? req.user : null
-      res.json({
-        date,
-        proofs: docs.map(broadcastProofOut),
-        mine: leader ? classLabelOf(leader.grade, leader.section) : null,
-      })
-    })
-  )
-
-  router.post(
-    '/leader/broadcast-proof',
-    api(async (req, res) => {
-      const user = req.user || {}
-      if (user.role !== 'leader') {
-        throw httpError(403, 'Only the class leader uploads the broadcast proof.')
-      }
-
-      const kind = req.body?.kind === 'screenshot' ? 'screenshot' : req.body?.kind === 'photo' ? 'photo' : null
-      if (!kind) throw httpError(400, 'Choose whether this is the photo or the screenshot.')
-
-      const image = readImageDataUrl(req.body?.image)
-      if (!image) throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
-      if (image.bytes.length > 6 * 1024 * 1024) {
-        throw httpError(413, 'That image is too large. Choose another one.')
-      }
-
-      const date = todayIso()
-      const label = classLabelOf(user.grade, user.section)
-      const upload = await uploadImage(image.bytes, {
-        folder: 'daily-check/broadcast-proofs',
-        publicId: `broadcast-${date}-${user.grade}-${user.section}-${kind}`,
-        mime: image.mime,
-        overwrite: true,
-      })
-
-      const doc = await BroadcastProof.findOneAndUpdate(
-        { date, grade: user.grade, section: user.section },
-        {
-          $set: {
-            label,
-            [kind]: {
-              url: upload.url,
-              publicId: upload.publicId,
-              bytes: upload.bytes,
-              at: new Date(),
-              by: user.name || 'Class Leader',
-            },
-            uploadedBy: user.name || 'Class Leader',
-            uploadedByEmail: user.email || null,
-          },
-          $setOnInsert: { date, grade: user.grade, section: user.section },
-        },
-        { upsert: true, new: true, setDefaultsOnInsert: true }
-      ).lean()
-
-      await writeAudit(
-        AuditLog,
-        kind === 'photo' ? 'Broadcast photo uploaded' : 'Broadcast screenshot uploaded',
-        `${label}: ${date} · ${upload.url}`
-      )
-
-      res.status(201).json({ ok: true, proof: broadcastProofOut(doc) })
-    })
-  )
-
+  // The broadcast board is the same board of posts as the announcement
+  // screen; rows written before the board had its own kind stay announcements.
   router.get(
     '/announcements',
     api(async (req, res) => {
-      const docs = await Announcement.find({})
+      const kind = req.query.kind === 'broadcast' ? 'broadcast' : 'announcement'
+      const filter = kind === 'broadcast' ? { kind } : { kind: { $ne: 'broadcast' } }
+      const docs = await Announcement.find(filter)
         .sort({ createdAt: -1 })
         .limit(60)
         .lean()
       const viewer = viewerKey(req.user)
-      res.json({ announcements: docs.map((doc) => announcementOut(doc, viewer)) })
+      res.json({ kind, announcements: docs.map((doc) => announcementOut(doc, viewer)) })
     })
   )
 
@@ -575,11 +475,19 @@ export function buildRecordsRouter({
     '/announcements',
     api(async (req, res) => {
       const role = req.user?.role
-      // The admin desk and the class leader both post to the shared board; the
-      // class leader then adds the class photo and description underneath the
-      // announcement the admin desk posted.
-      if (!['leader', 'admin', 'superadmin'].includes(role)) {
-        throw httpError(403, 'Only the admin desk or the class leader posts announcements.')
+      // A broadcast is the same board post as an announcement: the admin desk
+      // writes the title and the description, and every class leader proves it
+      // afterwards with a screenshot. Only the admin desk posts broadcasts.
+      const kind = req.body?.kind === 'broadcast' ? 'broadcast' : 'announcement'
+      const producers =
+        kind === 'broadcast' ? ['admin', 'superadmin'] : ['leader', 'admin', 'superadmin']
+      if (!producers.includes(role)) {
+        throw httpError(
+          403,
+          kind === 'broadcast'
+            ? 'Only the admin desk posts broadcasts.'
+            : 'Only the admin desk or the class leader posts announcements.'
+        )
       }
 
       // The admin desk writes the title and description only; the class leader
@@ -590,10 +498,15 @@ export function buildRecordsRouter({
       const text = String(role === 'leader' ? caption : description).trim()
       if (text.length > 1000) throw httpError(400, 'Keep the description under 1000 characters.')
       if (heading.length > 140) throw httpError(400, 'Keep the title under 140 characters.')
-      if (role !== 'leader' && !heading) throw httpError(400, 'Give the announcement a title.')
+      if (role !== 'leader' && !heading) {
+        throw httpError(
+          400,
+          `Give the ${kind === 'broadcast' ? 'broadcast' : 'announcement'} a title.`
+        )
+      }
 
       let upload = null
-      if (image) {
+      if (image && kind === 'announcement') {
         const match = String(image).match(
           /^data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+/=]+)$/
         )
@@ -614,6 +527,7 @@ export function buildRecordsRouter({
       if (!upload && role === 'leader') throw httpError(400, 'Take or choose a photo to post.')
 
       const doc = await Announcement.create({
+        kind,
         title: heading,
         caption: text,
         photoUrl: upload?.url || null,
@@ -641,11 +555,13 @@ export function buildRecordsRouter({
               date: istDateOf(doc.createdAt),
               grade: cls._id.grade,
               section: cls._id.section,
-              title: heading || 'Announcement',
+              title: heading || (kind === 'broadcast' ? 'Broadcast' : 'Announcement'),
               body:
                 text ||
-                'A new announcement is on the board. Open it to add the class picture.',
-              type: 'announcement',
+                (kind === 'broadcast'
+                  ? 'A new broadcast is on the board. Open it to add the class screenshot.'
+                  : 'A new announcement is on the board. Open it to add the class picture.'),
+              type: kind,
               target: 'Whole School',
               sender: INBOX_ROLE_LABEL[role] || 'Admin / Coordinator',
               fromRole: 'admin',
@@ -660,8 +576,12 @@ export function buildRecordsRouter({
 
       await writeAudit(
         AuditLog,
-        upload ? 'Announcement photo posted' : 'Announcement posted',
-        `${INBOX_ROLE_LABEL[role] || role}: ${heading || upload?.url || 'announcement'}`
+        kind === 'broadcast'
+          ? 'Broadcast posted'
+          : upload
+            ? 'Announcement photo posted'
+            : 'Announcement posted',
+        `${INBOX_ROLE_LABEL[role] || role}: ${heading || upload?.url || kind}`
       )
       res.status(201).json({ announcement: announcementOut(doc.toObject(), viewerKey(req.user)) })
     })
@@ -669,7 +589,8 @@ export function buildRecordsRouter({
 
   // ---- announcement and broadcast tracking ------------------------------
   // One sheet for the admin desk: every class on the roster, whether it opened
-  // the chosen message, when it did, and the photo that class uploaded.
+  // the chosen post, when it did, and the proof that class uploaded (a class
+  // picture for an announcement, a screenshot for a broadcast).
   const IST_OFFSET = '+05:30'
   const istDateOf = (value) =>
     value ? new Date(value).toLocaleDateString('en-CA', { timeZone: IST }) : ''
@@ -684,106 +605,48 @@ export function buildRecordsRouter({
     api(async (req, res) => {
       const kind = req.query.kind === 'announcement' ? 'announcement' : 'broadcast'
       const wantedId = String(req.query.id || '').trim()
-      if (!wantedId) throw httpError(400, 'Pick a message to track.')
+      if (!wantedId) throw httpError(400, 'Pick a post to track.')
 
-      let title = ''
-      let date = ''
-      let sentAt = ''
-      let target = 'Whole School'
-      let id = wantedId
+      const noun = kind === 'broadcast' ? 'broadcast' : 'announcement'
+      if (!/^[0-9a-f]{24}$/i.test(wantedId)) throw httpError(400, `Pick a ${noun} to track.`)
 
-      // A class that was addressed by the message, and the moment its leader
-      // opened it.
-      const addressed = new Set() // "PU1:A"
+      const doc = await Announcement.findOne({ _id: wantedId, kind }).lean()
+      if (!doc) throw httpError(404, `That ${noun} is no longer on the board.`)
+
+      const title = doc.title || doc.caption || (kind === 'broadcast' ? 'Broadcast' : 'Announcement')
+      const date = istDateOf(doc.createdAt)
+      const sentAt = istClock(doc.createdAt)
+      const target = 'Whole School'
+      const id = String(doc._id)
+
+      // Which class opened the post, and the moment it did.
       const views = new Map() // "11A" -> { date, time, by }
       const uploadsByClass = new Map() // "11A" -> { url, at, by }
-      // A class leader's own photo announcement carries its picture; it is
-      // proof for that announcement only.
+      // The class leader's own photo announcement carries its picture; it is
+      // proof for that announcement only. A broadcast is proved by the
+      // screenshots each class uploaded against it below.
       let ownPhoto = null
 
-      if (kind === 'broadcast') {
-        // Batch ids group one send across sections; rows written before batch
-        // ids fall back to the date, clock, subject and audience.
-        const composite = {
-          date: String(req.query.date || ''),
-          sentAt: String(req.query.sentAt || ''),
-          title: String(req.query.title || ''),
-          target: String(req.query.target || ''),
-        }
-        const filter = composite.date
-          ? { $or: [{ batchId: wantedId }, composite] }
-          : { batchId: wantedId }
-        const docs = await LeaderMessage.find(filter).lean()
-        if (docs.length === 0) throw httpError(404, 'That broadcast is not on record.')
+      // The proof a class uploaded for this exact post: a class picture for
+      // an announcement, a screenshot for a broadcast.
+      const uploads = await ClassUpload.find({
+        messageId: doc._id,
+        kind: kind === 'broadcast' ? 'screenshot' : 'picture',
+      }).lean()
+      for (const upload of uploads) {
+        uploadsByClass.set(upload.label, {
+          url: upload.photoUrl,
+          urls: (upload.photos?.length
+            ? upload.photos.map((photo) => photo.url)
+            : [upload.photoUrl]
+          ).filter(Boolean),
+          at: istClock(upload.uploadedAt),
+          by: upload.uploadedBy || null,
+          note: upload.note || '',
+        })
+      }
 
-        const head = docs[0]
-        title = head.title
-        date = head.date || ''
-        sentAt = head.sentAt || ''
-        target = head.target || 'Whole School'
-        id = head.batchId || wantedId
-
-        for (const doc of docs) {
-          addressed.add(`${doc.grade}:${doc.section}`)
-          const read = doc.seenAt || doc.acknowledgedAt
-          if (!read) continue
-          // New rows carry the exact moment of the view; older ones only kept
-          // a clock, so the message day stands in for the date.
-          const stamp = doc.seenStamp ? new Date(doc.seenStamp) : null
-          views.set(classLabelOf(doc.grade, doc.section), {
-            date: stamp ? istDateOf(stamp) : doc.seenOn || date,
-            time: stamp ? istClockSeconds(stamp) : clockOnly(read),
-            by: doc.seenBy || doc.acknowledgedBy || 'Class leader',
-            email: doc.seenByEmail || null,
-          })
-        }
-
-        // Pictures each class uploaded for this announcement.
-        const uploads = await ClassUpload.find(
-          head.batchId
-            ? { batchId: head.batchId }
-            : { messageId: { $in: docs.map((doc) => doc._id) } }
-        ).lean()
-        for (const upload of uploads) {
-          uploadsByClass.set(upload.label, {
-            url: upload.photoUrl,
-            urls: (upload.photos?.length
-              ? upload.photos.map((photo) => photo.url)
-              : [upload.photoUrl]
-            ).filter(Boolean),
-            at: istClock(upload.uploadedAt),
-            by: upload.uploadedBy || null,
-            note: upload.note || '',
-          })
-        }
-      } else {
-        if (!/^[0-9a-f]{24}$/i.test(wantedId)) throw httpError(400, 'Pick an announcement to track.')
-        const doc = await Announcement.findById(wantedId).lean()
-        if (!doc) throw httpError(404, 'That announcement is no longer available.')
-
-        title = doc.title || doc.caption || 'Announcement'
-        date = istDateOf(doc.createdAt)
-        sentAt = istClock(doc.createdAt)
-        id = String(doc._id)
-
-        // Proof photos a class uploaded for this exact announcement.
-        const uploads = await ClassUpload.find({
-          messageId: doc._id,
-          kind: 'picture',
-        }).lean()
-        for (const upload of uploads) {
-          uploadsByClass.set(upload.label, {
-            url: upload.photoUrl,
-            urls: (upload.photos?.length
-              ? upload.photos.map((photo) => photo.url)
-              : [upload.photoUrl]
-            ).filter(Boolean),
-            at: istClock(upload.uploadedAt),
-            by: upload.uploadedBy || null,
-            note: upload.note || '',
-          })
-        }
-
+      if (kind === 'announcement') {
         const contextLabel = String(doc.context || '').split('·')[0].trim()
         if (doc.photoUrl && /^1[12][A-Z]{1,2}$/.test(contextLabel)) {
           ownPhoto = {
@@ -795,15 +658,15 @@ export function buildRecordsRouter({
             note: '',
           }
         }
+      }
 
-        for (const view of doc.classViews || []) {
-          if (!view?.label) continue
-          views.set(String(view.label), {
-            date: view.at ? istDateOf(view.at) : null,
-            time: view.at ? istClock(view.at) : null,
-            by: null,
-          })
-        }
+      for (const view of doc.classViews || []) {
+        if (!view?.label) continue
+        views.set(String(view.label), {
+          date: view.at ? istDateOf(view.at) : null,
+          time: view.at ? istClock(view.at) : null,
+          by: null,
+        })
       }
 
       // The class leader on record is the first student by roll number, the
@@ -821,11 +684,8 @@ export function buildRecordsRouter({
 
       const rows = grouped.map((row, index) => {
         const label = classLabelOf(row._id.grade, row._id.section)
-        const targeted = kind === 'announcement' || addressed.has(`${row._id.grade}:${row._id.section}`)
         const view = views.get(label) || null
-        // A message's proof is only the file uploaded against that message.
-        // The daily announcement photos are the announcement board's own
-        // entries, not proof for a broadcast or an announcement message.
+        // A post's proof is only the file uploaded against that post.
         const photo =
           uploadsByClass.get(label) ||
           (kind === 'announcement' && ownPhoto?.label === label ? ownPhoto : null) ||
@@ -836,7 +696,7 @@ export function buildRecordsRouter({
           grade: row._id.grade,
           section: row._id.section,
           leader: row.leader || '',
-          status: !targeted ? 'not-sent' : view ? 'viewed' : 'pending',
+          status: view ? 'viewed' : 'pending',
           viewedDate: view?.date || null,
           viewedTime: view?.time || null,
           viewedBy: view?.by || null,
@@ -1540,6 +1400,11 @@ export function buildRecordsRouter({
       const { type, scope, sections = [], date, title, body } = req.body || {}
 
       if (!MESSAGE_TYPES[type]) throw httpError(400, 'Choose a message type.')
+      // A broadcast is posted on the broadcast board like an announcement,
+      // never sent as a free-standing message.
+      if (type === 'broadcast') {
+        throw httpError(400, 'Post broadcasts on the Broadcast screen.')
+      }
 
       const subject = String(title || '').trim() || MESSAGE_TYPES[type]
       const text = String(body || '').trim()
@@ -2710,20 +2575,25 @@ export function buildRecordsRouter({
     })
   )
 
-  // A class leader's proof photo for an announcement on the shared board.
-  // The upload is tied to that announcement, so the tracking sheet shows it
-  // only for the announcement it belongs to.
+  // A class leader's proof for a board post: a class picture for an
+  // announcement, a screenshot for a broadcast. The upload is tied to that
+  // post, so the tracking sheet shows it only for the post it belongs to.
   router.post(
-    '/leader/announcements/:id/class-photo',
+    ['/leader/announcements/:id/class-photo', '/leader/broadcasts/:id/screenshot'],
     api(async (req, res) => {
       const user = req.user || {}
       if (user.role !== 'leader') {
-        throw httpError(403, 'Only the class leader uploads the class photo.')
+        throw httpError(403, 'Only the class leader uploads the proof.')
       }
-      if (!/^[0-9a-f]{24}$/i.test(req.params.id)) throw httpError(400, 'Unknown announcement.')
+      if (!/^[0-9a-f]{24}$/i.test(req.params.id)) throw httpError(400, 'Unknown post.')
 
       const announcement = await Announcement.findById(req.params.id).lean()
-      if (!announcement) throw httpError(404, 'That announcement is no longer available.')
+      if (!announcement) throw httpError(404, 'That post is no longer on the board.')
+
+      // An announcement takes a class picture, a broadcast a screenshot; both
+      // are picked from the device, never taken with the camera.
+      const kind = announcement.kind === 'broadcast' ? 'screenshot' : 'picture'
+      const noun = kind === 'screenshot' ? 'screenshot' : 'photo'
 
       const { image, images, note } = req.body || {}
       const text = String(note ?? '').trim()
@@ -2740,7 +2610,7 @@ export function buildRecordsRouter({
       // each one is uploaded separately and added to the class's list.
       const incoming = Array.isArray(images) ? images : image ? [image] : []
       if (incoming.length > 8) {
-        throw httpError(400, 'Add up to 8 photos at a time.')
+        throw httpError(400, `Add up to 8 ${noun}s at a time.`)
       }
 
       const stamp = Date.now().toString(36)
@@ -2765,8 +2635,11 @@ export function buildRecordsRouter({
                 : 'image/jpeg'
 
         const upload = await uploadImage(bytes, {
-          folder: 'daily-check/class-pictures',
-          publicId: `ann-${announcement._id}-${user.grade}-${user.section}-${stamp}-${index}`,
+          folder:
+            kind === 'screenshot'
+              ? 'daily-check/broadcast-proofs'
+              : 'daily-check/class-pictures',
+          publicId: `${kind === 'screenshot' ? 'broadcast' : 'ann'}-${announcement._id}-${user.grade}-${user.section}-${stamp}-${index}`,
           mime,
         })
         added.push({
@@ -2802,8 +2675,11 @@ export function buildRecordsRouter({
           $set: {
             date: istDateOf(announcement.createdAt),
             batchId: null,
-            title: announcement.caption || 'Announcement photo',
-            kind: 'picture',
+            title:
+              announcement.title ||
+              announcement.caption ||
+              (kind === 'screenshot' ? 'Broadcast screenshot' : 'Announcement photo'),
+            kind,
             label,
             note: text,
             // The first photo stays the single link older screens read.
@@ -2830,8 +2706,14 @@ export function buildRecordsRouter({
 
       await writeAudit(
         AuditLog,
-        added.length > 1 ? 'Announcement class photos uploaded' : 'Announcement class photo uploaded',
-        `${label}: ${announcement.caption || 'Announcement photo'} · ${added.length || 0} photo(s)`
+        kind === 'screenshot'
+          ? added.length > 1
+            ? 'Broadcast screenshots uploaded'
+            : 'Broadcast screenshot uploaded'
+          : added.length > 1
+            ? 'Announcement class photos uploaded'
+            : 'Announcement class photo uploaded',
+        `${label}: ${announcement.title || announcement.caption || 'Board post'} · ${added.length || 0} file(s)`
       )
 
       res.status(201).json({

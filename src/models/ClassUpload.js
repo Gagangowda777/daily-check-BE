@@ -15,7 +15,7 @@ const classUploadSchema = new mongoose.Schema(
     }, // the leader's copy of the announcement
     title: { type: String, default: '' },
     // An announcement takes a class picture; a broadcast takes a screenshot
-    // such as the WhatsApp thread the leader forwarded it on.
+    // of the thread the leader forwarded it on, picked from the device.
     kind: {
       type: String,
       required: true,

@@ -4,7 +4,6 @@ import BusLog from './models/BusLog.js'
 import SectionNc from './models/SectionNc.js'
 import DayArchive from './models/DayArchive.js'
 import AuditLog from './models/AuditLog.js'
-import BroadcastProof from './models/BroadcastProof.js'
 import { cloudinaryConfig, deleteImage, uploadImage } from './cloudinary.js'
 
 export { cloudinaryConfig }
@@ -302,45 +301,13 @@ export async function purgeDay(date, { days = retentionDays(), dryRun = false } 
   return { date, archived: total, url: upload.url }
 }
 
-// The daily broadcast photo and screenshot of every class are removed once
-// they are older than the retention window. The broadcast messages themselves
-// are never deleted, so only the two files and their links go. A file that
-// cannot be removed keeps its row, and the next run tries again.
-async function purgeBroadcastProofs(days) {
-  const rows = await BroadcastProof.find({ date: { $lt: isoDaysAgo(days) } }).lean()
-  let purged = 0
-  for (const row of rows) {
-    let failed = false
-    for (const slot of [row.photo, row.screenshot]) {
-      if (!slot?.publicId) continue
-      try {
-        await deleteImage(slot.publicId)
-      } catch (error) {
-        failed = true
-        console.error(`[retention] broadcast proof ${slot.publicId} kept: ${error.message}`)
-      }
-    }
-    if (failed) continue
-    await BroadcastProof.deleteOne({ _id: row._id })
-    purged += 1
-  }
-  return purged
-}
-
 export async function runRetention({ days = retentionDays(), dryRun = false } = {}) {
   const dates = await expiredDates(days)
 
   if (!dryRun && !cloudinaryConfig()) {
     console.warn('[retention] CLOUDINARY_* is not set, so nothing was deleted.')
-    return { days, dates, purged: 0, proofs: 0, results: [], skipped: 'cloudinary' }
+    return { days, dates, purged: 0, results: [], skipped: 'cloudinary' }
   }
-
-  // The broadcast proofs go on the same window, whether or not an Excel day
-  // is due to be archived this time.
-  const proofs = dryRun
-    ? await BroadcastProof.countDocuments({ date: { $lt: isoDaysAgo(days) } })
-    : await purgeBroadcastProofs(days)
-  if (proofs) console.log(`[retention] ${proofs} broadcast proof(s) deleted`)
 
   const results = []
   for (const date of dates) {
@@ -358,7 +325,6 @@ export async function runRetention({ days = retentionDays(), dryRun = false } = 
     days,
     dates,
     purged: results.filter((result) => result.archived).length,
-    proofs,
     results,
   }
 }

@@ -1,11 +1,20 @@
 import mongoose from 'mongoose'
 
-// An announcement posted from an announcement screen. The admin desk writes
-// the title and description, and the class leader attaches the photo later, so
-// the image fields stay empty until somebody uploads one. The image itself
-// lives in Cloudinary; only the address and who posted it are kept here.
+// A board post: an announcement or a broadcast. The admin desk writes the
+// title and description, and the class leader attaches the proof later, so the
+// image fields stay empty until somebody uploads one. An announcement is
+// proved with a class picture and a broadcast with a screenshot, both kept in
+// ClassUpload. The image itself lives in Cloudinary; only the address and who
+// posted it are kept here.
 const announcementSchema = new mongoose.Schema(
   {
+    kind: {
+      type: String,
+      required: true,
+      enum: ['announcement', 'broadcast'],
+      default: 'announcement',
+      index: true,
+    },
     title: { type: String, default: '', trim: true },
     caption: { type: String, default: '', trim: true }, // the description
     photoUrl: { type: String, default: null },
@@ -31,6 +40,6 @@ const announcementSchema = new mongoose.Schema(
   { timestamps: true }
 )
 
-announcementSchema.index({ createdAt: -1 })
+announcementSchema.index({ kind: 1, createdAt: -1 })
 
 export default mongoose.model('Announcement', announcementSchema)
