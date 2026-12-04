@@ -124,8 +124,8 @@ const students = roster.map((row) => {
   return {
     rollNo: row.rollNo,
     name: row.name,
-    // Batch 26 joined in 2026 (PU1 / Grade 11), batch 25 is PU2 (Grade 12).
-    grade: row.batch === '26' ? 'PU1' : 'PU2',
+    // The roster file carries the grade; older rows fall back to the batch.
+    grade: row.grade || (row.batch === '26' ? 'PU1' : 'PU2'),
     section: row.section,
     busRoute: usesBus ? `R${routeNumber}` : null,
   }
