@@ -3471,6 +3471,45 @@ export function buildRecordsRouter({
     })
   )
 
+  // Every class in the school, so a class teacher can read the whole school's
+  // day beside their own section. Marking stays on their own section.
+  router.get(
+    '/teacher/classes',
+    api(async (req, res) => {
+      const date = req.query.date || todayIso()
+      const [roster, sections, records] = await Promise.all([
+        Student.find().select('grade section').lean(),
+        Section.find().select('grade section teacher').lean(),
+        DailyRecord.find({ date }).select('grade section').lean(),
+      ])
+
+      const pairs = new Map()
+      for (const row of [...roster, ...sections, ...records]) {
+        if (!row.grade || !row.section) continue
+        const key = `${row.grade}:${row.section}`
+        if (!pairs.has(key)) {
+          pairs.set(key, {
+            grade: row.grade,
+            section: row.section,
+            label: `${row.grade === 'PU1' ? '11' : '12'}${row.section}`,
+          })
+        }
+      }
+      const teacherByKey = new Map(
+        sections.map((row) => [`${row.grade}:${row.section}`, row.teacher || 'Class Teacher'])
+      )
+
+      const classes = [...pairs.values()]
+        .sort((a, b) => a.label.localeCompare(b.label))
+        .map((row) => ({
+          ...row,
+          teacher: teacherByKey.get(`${row.grade}:${row.section}`) || 'Class Teacher',
+        }))
+
+      res.json({ date, classes })
+    })
+  )
+
   // Notes the class leader sent up to this teacher.
   router.get(
     '/teacher/notes',
