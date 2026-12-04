@@ -243,16 +243,13 @@ export function authorize(req, res, next) {
   next()
 }
 
-// Teachers and leaders can only ever act on their own section, regardless of
-// what the browser sends. A class teacher reads any class: the GET query keeps
-// the requested section while every change stays on their own.
+// Teachers and leaders can only ever read or act on their own section,
+// regardless of what the browser sends. The class teacher dashboard shows
+// that one class and nothing else.
 export function scopeToUser(req, res, next) {
   const { role, grade, section } = req.user || {}
   if (role === 'teacher' || role === 'leader') {
-    const path = `${req.baseUrl || ''}${req.path || req.url || ''}`
-    const readsAnyClass =
-      req.method === 'GET' && role === 'teacher' && path.includes('/teacher/')
-    if (req.query && typeof req.query === 'object' && !readsAnyClass) {
+    if (req.query && typeof req.query === 'object') {
       req.query.grade = grade
       req.query.section = section
     }
