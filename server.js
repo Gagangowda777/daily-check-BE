@@ -185,7 +185,7 @@ async function start() {
       `[api] listening on http://localhost:${PORT}` +
         (cloudinaryConfig()
           ? ' - Cloudinary configured'
-          : ' - Cloudinary NOT configured: announcement photos and archives will fail')
+          : ' - Cloudinary NOT configured: announcement and broadcast photos will fail')
     )
   )
 

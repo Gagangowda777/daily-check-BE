@@ -169,10 +169,6 @@ export function authorize(req, res, next) {
   // The announcement screens on every dashboard share one photo board.
   const announcement = path === '/announcements' || path.startsWith('/announcements/')
 
-  // Broadcast archives are read by every dashboard, inside its inbox.
-  // The class leader also posts their own proof photo against an archived day.
-  const archives = path === '/archives' || path.startsWith('/archives/')
-
   // The super admin inbox shows the admin desk's read tracking for every
   // broadcast and announcement, so it reads the same sources and sheet.
   const superAdminTracking =
@@ -215,19 +211,16 @@ export function authorize(req, res, next) {
     (role === 'superadmin' &&
       (path.startsWith('/superadmin/') ||
         announcement ||
-        archives ||
         superAdminTracking ||
         superAdminTransport ||
         reportRead)) ||
     (role === 'teacher' &&
       (path.startsWith('/teacher/') ||
         announcement ||
-        archives ||
         teacherTracking)) ||
     (role === 'transport' &&
       (path.startsWith('/transport/') ||
         announcement ||
-        archives ||
         transportAnnouncementTracking)) ||
     // The class leader posts the announcement photos and the daily broadcast
     // proof every dashboard reads.
@@ -235,13 +228,11 @@ export function authorize(req, res, next) {
       (path.startsWith('/leader/') ||
         path === '/inbox' ||
         announcement ||
-        archives ||
         leaderTracking)) ||
     (role === 'disciplinary' && disciplinaryDesk) ||
     (role === 'gate' &&
       (path.startsWith('/gate/') ||
         announcement ||
-        archives ||
         path === '/students/search' ||
         /^\/students\/[A-Za-z0-9_-]+$/.test(path)))
 
