@@ -266,8 +266,9 @@ export function buildRecordsRouter({
     createdAt: doc.createdAt,
   })
 
-  // Snapshots taken before a past day's Excel rows were deleted, newest
-  // first. The Broadcast screen shows these as proof of what was archived.
+  // Days whose Excel rows were snapshotted and then deleted, newest first.
+  // The snapshot image stays the Excel archive record; the Broadcast screen
+  // only lists the day and its row counts, not the picture.
   router.get(
     '/archives',
     api(async (req, res) => {
@@ -292,7 +293,6 @@ export function buildRecordsRouter({
           return {
             id: String(doc._id),
             date: doc.date,
-            url: leader ? null : doc.url,
             rows: doc.rows || 0,
             counts: doc.counts || {},
             deletedAt: doc.deletedAt || null,
