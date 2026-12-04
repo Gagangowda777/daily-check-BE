@@ -3585,6 +3585,79 @@ export function buildRecordsRouter({
     })
   )
 
+  // An NC can be forgiven, by the class teacher or the coordinator: the
+  // student's own count drops first, then the section's tracker follows it.
+  const reduceStudentNc = async ({ date, grade, section, rollNo, count }) => {
+    const amount = Math.floor(Number(count))
+    if (!rollNo) throw httpError(400, 'Pick the student whose NC should be reduced.')
+    if (!Number.isFinite(amount) || amount < 1) {
+      throw httpError(400, 'Enter how many NCs to reduce.')
+    }
+
+    const [record, sectionNc, entryDoc] = await Promise.all([
+      DailyRecord.findOne({ date, grade, section, rollNo }).lean(),
+      SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
+      EntrySection.findOne({ date, grade, section }).lean(),
+    ])
+
+    const recordCount = Number(record?.ncCount) || (record?.ncFlag ? 1 : 0)
+    const listed = (sectionNc?.students || []).some(
+      (roll) => String(roll || '').trim().toUpperCase() === rollNo
+    )
+    // A student picked on the CC NC sheet carries one NC even when the
+    // attendance row has none of its own.
+    const available = Math.max(recordCount, listed ? 1 : 0)
+    if (available < 1) throw httpError(400, `${rollNo} has no NC on ${date} to reduce.`)
+    if (amount > available) {
+      throw httpError(400, `${rollNo} has only ${available} NC(s), so ${amount} cannot be reduced.`)
+    }
+
+    // The attendance row holds the count; the sheet only lists the student.
+    // So the row is reduced first, and once nothing is left the student comes
+    // off the sheet list too.
+    const remaining = available - amount
+    if (record && recordCount > 0) {
+      const left = Math.max(0, recordCount - amount)
+      const updates = left > 0
+        ? { ncCount: left, ncFlag: true }
+        : { ncCount: 0, ncFlag: false, ncReason: null, ncAt: null }
+      if (
+        left === 0 &&
+        record.restrictionType === 'exit' &&
+        /nc/i.test(record.restrictionReason || '')
+      ) {
+        updates.resolutionStatus = 'resolved'
+        updates.resolvedOn = date
+        updates.resolutionNote = 'NCs reduced and cleared'
+      }
+      await DailyRecord.updateOne({ date, grade, section, rollNo }, { $set: updates })
+    }
+
+    if (SectionNc) {
+      const patch = {}
+      if (remaining === 0 && listed) {
+        patch.students = (sectionNc.students || []).filter(
+          (roll) => String(roll || '').trim().toUpperCase() !== rollNo
+        )
+      }
+      const sectionCount = Math.max(0, (Number(sectionNc.count) || 0) - amount)
+      if (sectionCount !== (Number(sectionNc.count) || 0)) patch.count = sectionCount
+      if (Object.keys(patch).length) {
+        await SectionNc.updateOne({ date, grade, section }, { $set: patch })
+      }
+    }
+
+    // The section's own figure follows the reduction and never goes below zero.
+    if (entryDoc && entryDoc.ncCount !== null && entryDoc.ncCount !== undefined) {
+      await EntrySection.updateOne(
+        { date, grade, section },
+        { $set: { ncCount: Math.max(0, (Number(entryDoc.ncCount) || 0) - amount) } }
+      )
+    }
+
+    return { reduced: amount, remaining }
+  }
+
   router.post(
     '/teacher/nc',
     api(async (req, res) => {
@@ -3602,6 +3675,30 @@ export function buildRecordsRouter({
       )
       await writeAudit(AuditLog, 'NC updated', `${grade}/${section}: ${Math.round(count)} NC`)
       res.json({ ok: true })
+    })
+  )
+
+  // The class teacher can forgive an NC student by student from the tracker.
+  router.post(
+    '/teacher/nc/reduce',
+    api(async (req, res) => {
+      const { grade, section } = needSection(req.body || {})
+      const date = req.body?.date || todayIso()
+      const rollNo = String(req.body?.rollNo || '').trim().toUpperCase()
+      const result = await reduceStudentNc({
+        date,
+        grade,
+        section,
+        rollNo,
+        count: req.body?.count,
+      })
+      const teacher = await teacherOf(grade, section)
+      await writeAudit(
+        AuditLog,
+        'NC reduced',
+        `${rollNo}: ${result.reduced} NC(s), ${result.remaining} left for ${date} by ${teacher} (${section})`
+      )
+      res.json({ ok: true, rollNo, date, ...result })
     })
   )
 
@@ -5771,12 +5868,39 @@ export function buildRecordsRouter({
       const section = String(req.params.section || '').trim().toUpperCase()
       if (!grade || !section) throw httpError(400, 'Choose a valid grade and section.')
 
-      const students = await Student.find({ grade, section })
-        .sort({ rollNo: 1 })
-        .select('rollNo name grade section')
-        .lean()
+      const date = req.params.date || todayIso()
+      const [students, flagged, sectionNc] = await Promise.all([
+        Student.find({ grade, section })
+          .sort({ rollNo: 1 })
+          .select('rollNo name grade section')
+          .lean(),
+        DailyRecord.find({ date, grade, section, ncFlag: true })
+          .select('rollNo ncCount ncReason')
+          .lean(),
+        SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
+      ])
 
-      res.json({ students })
+      const flaggedByRoll = new Map(flagged.map((row) => [row.rollNo, row]))
+      const listedRolls = new Set(
+        (sectionNc?.students || [])
+          .map((roll) => String(roll || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+
+      // Each student carries the NCs the sheet put on them, so the
+      // coordinator can see how many are there before reducing one.
+      res.json({
+        students: students.map((student) => {
+          const record = flaggedByRoll.get(student.rollNo)
+          const listed = listedRolls.has(student.rollNo)
+          return {
+            ...student,
+            ncCount: Math.max(Number(record?.ncCount) || 0, listed ? 1 : 0),
+            ncReason:
+              record?.ncReason || (listed ? 'Coordinator CC NC' : null),
+          }
+        }),
+      })
     })
   )
 
@@ -6254,6 +6378,33 @@ export function buildRecordsRouter({
 
       await writeAudit(AuditLog, 'Data entry: CC NC sheet', `${saved} section(s) saved for ${day}`)
       res.json({ ok: true, saved })
+    })
+  )
+
+  // The coordinator can reduce an NC from the same sheet it was given on.
+  router.post(
+    '/datasheet/nc/reduce',
+    api(async (req, res) => {
+      const grade = req.body?.grade === 'PU2' ? 'PU2' : req.body?.grade === 'PU1' ? 'PU1' : null
+      const section = String(req.body?.section || '').trim().toUpperCase()
+      if (!grade || !section) throw httpError(400, 'Choose the section to update.')
+      const date = req.body?.date || todayIso()
+      const rollNo = String(req.body?.rollNo || '').trim().toUpperCase()
+
+      const result = await reduceStudentNc({
+        date,
+        grade,
+        section,
+        rollNo,
+        count: req.body?.count,
+      })
+      const author = req.user?.name || req.user?.email || 'Coordinator'
+      await writeAudit(
+        AuditLog,
+        'Data entry: NC reduced',
+        `${rollNo}: ${result.reduced} NC(s), ${result.remaining} left for ${date} by ${author}`
+      )
+      res.json({ ok: true, rollNo, date, ...result })
     })
   )
 
