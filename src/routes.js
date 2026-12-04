@@ -3195,6 +3195,35 @@ export function buildRecordsRouter({
     return 'sent'
   }
 
+  // A student's NC count is how many NCs are still standing: an NC given on
+  // any day stays with the student until it is reduced, so the tracker and
+  // the coordinator's roster list everyone who currently carries one.
+  const outstandingNcs = async ({ grade, section, upTo, rollNos = null }) => {
+    const filter = { grade, section, ncCount: { $gt: 0 } }
+    if (upTo) filter.date = { $lte: upTo }
+    if (rollNos) filter.rollNo = { $in: rollNos }
+    const rows = await DailyRecord.find(filter)
+      .select('rollNo name ncCount ncReason date')
+      .sort({ date: 1 })
+      .lean()
+
+    const totals = new Map()
+    for (const row of rows) {
+      const total = totals.get(row.rollNo) || {
+        rollNo: row.rollNo,
+        name: row.name,
+        count: 0,
+        reason: null,
+      }
+      total.count += Number(row.ncCount) || 0
+      // The newest reason is the one the tracker shows for the student.
+      if (row.ncReason) total.reason = row.ncReason
+      total.name = row.name || total.name
+      totals.set(row.rollNo, total)
+    }
+    return totals
+  }
+
   router.get(
     '/teacher/today',
     api(async (req, res) => {
@@ -3371,8 +3400,18 @@ export function buildRecordsRouter({
         : []
       const recordsByRoll = new Map(records.map((record) => [record.rollNo, record]))
       const rosterByRoll = new Map(selectedNcRoster.map((student) => [student.rollNo, student]))
+      // Every NC still standing is listed, whichever day it was given on.
+      const ncTotals = await outstandingNcs({ grade, section, upTo: date })
       const ncStudentMap = new Map(
-        attendance.filter((row) => row.ncFlag).map((row) => [row.rollNo, row])
+        [...ncTotals.values()].map((total) => [
+          total.rollNo,
+          {
+            rollNo: total.rollNo,
+            name: total.name,
+            ncCount: total.count,
+            ncReason: total.reason || 'Coordinator CC NC',
+          },
+        ])
       )
       for (const rollNo of selectedNcRollNos) {
         const record = recordsByRoll.get(rollNo)
@@ -3687,35 +3726,41 @@ export function buildRecordsRouter({
       throw httpError(400, 'Enter how many NCs to reduce.')
     }
 
-    const [record, sectionNc, entryDoc] = await Promise.all([
-      DailyRecord.findOne({ date, grade, section, rollNo }).lean(),
+    const [totals, held, sectionNc, entryDoc] = await Promise.all([
+      outstandingNcs({ grade, section, upTo: date, rollNos: [rollNo] }),
+      DailyRecord.find({ grade, section, rollNo, date: { $lte: date }, ncCount: { $gt: 0 } })
+        .select('ncCount restrictionType restrictionReason')
+        .sort({ date: -1 })
+        .lean(),
       SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
       EntrySection.findOne({ date, grade, section }).lean(),
     ])
 
-    const recordCount = Number(record?.ncCount) || (record?.ncFlag ? 1 : 0)
+    const recordCount = Number(totals.get(rollNo)?.count) || 0
     const listed = (sectionNc?.students || []).some(
       (roll) => String(roll || '').trim().toUpperCase() === rollNo
     )
-    // A student picked on the CC NC sheet carries one NC even when the
-    // attendance row has none of its own.
+    // A student picked on the CC NC sheet carries one NC even when no
+    // attendance row has one.
     const available = Math.max(recordCount, listed ? 1 : 0)
     if (available < 1) throw httpError(400, `${rollNo} has no NC on ${date} to reduce.`)
     if (amount > available) {
       throw httpError(400, `${rollNo} has only ${available} NC(s), so ${amount} cannot be reduced.`)
     }
 
-    // The attendance row holds the count; the sheet only lists the student.
-    // So the row is reduced first, and once nothing is left the student comes
-    // off the sheet list too.
-    const remaining = available - amount
-    if (record && recordCount > 0) {
-      const left = Math.max(0, recordCount - amount)
-      const updates = left > 0
-        ? { ncCount: left, ncFlag: true }
+    // The NCs still standing sit on the days they were given, so the newest
+    // day gives way first and older history stays underneath.
+    let left = Math.min(amount, recordCount)
+    for (const record of held) {
+      if (left <= 0) break
+      const count = Number(record.ncCount) || 0
+      const take = Math.min(count, left)
+      const rest = count - take
+      const updates = rest > 0
+        ? { ncCount: rest, ncFlag: true }
         : { ncCount: 0, ncFlag: false, ncReason: null, ncAt: null }
       if (
-        left === 0 &&
+        rest === 0 &&
         record.restrictionType === 'exit' &&
         /nc/i.test(record.restrictionReason || '')
       ) {
@@ -3723,12 +3768,15 @@ export function buildRecordsRouter({
         updates.resolvedOn = date
         updates.resolutionNote = 'NCs reduced and cleared'
       }
-      await DailyRecord.updateOne({ date, grade, section, rollNo }, { $set: updates })
+      await DailyRecord.updateOne({ _id: record._id }, { $set: updates })
+      left -= take
     }
 
-    if (SectionNc) {
+    const remaining = available - amount
+    const fromList = amount > recordCount && listed
+    if (sectionNc) {
       const patch = {}
-      if (remaining === 0 && listed) {
+      if (fromList) {
         patch.students = (sectionNc.students || []).filter(
           (roll) => String(roll || '').trim().toUpperCase() !== rollNo
         )
@@ -5962,35 +6010,31 @@ export function buildRecordsRouter({
       if (!grade || !section) throw httpError(400, 'Choose a valid grade and section.')
 
       const date = req.params.date || todayIso()
-      const [students, flagged, sectionNc] = await Promise.all([
+      const [students, totals, sectionNc] = await Promise.all([
         Student.find({ grade, section })
           .sort({ rollNo: 1 })
           .select('rollNo name grade section')
           .lean(),
-        DailyRecord.find({ date, grade, section, ncFlag: true })
-          .select('rollNo ncCount ncReason')
-          .lean(),
+        outstandingNcs({ grade, section, upTo: date }),
         SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
       ])
 
-      const flaggedByRoll = new Map(flagged.map((row) => [row.rollNo, row]))
       const listedRolls = new Set(
         (sectionNc?.students || [])
           .map((roll) => String(roll || '').trim().toUpperCase())
           .filter(Boolean)
       )
 
-      // Each student carries the NCs the sheet put on them, so the
-      // coordinator can see how many are there before reducing one.
+      // Each student carries every NC still standing, so the coordinator can
+      // see how many are there before reducing one.
       res.json({
         students: students.map((student) => {
-          const record = flaggedByRoll.get(student.rollNo)
+          const total = totals.get(student.rollNo) || null
           const listed = listedRolls.has(student.rollNo)
           return {
             ...student,
-            ncCount: Math.max(Number(record?.ncCount) || 0, listed ? 1 : 0),
-            ncReason:
-              record?.ncReason || (listed ? 'Coordinator CC NC' : null),
+            ncCount: Math.max(Number(total?.count) || 0, listed ? 1 : 0),
+            ncReason: total?.reason || (listed ? 'Coordinator CC NC' : null),
           }
         }),
       })
@@ -6509,7 +6553,7 @@ export function buildRecordsRouter({
       await ensureToday()
       const date = req.query.date || todayIso()
 
-      const [records, groups, docs, sections, sectionNcs] = await Promise.all([
+      const [records, groups, docs, sections, sectionNcs, ncTotals] = await Promise.all([
         DailyRecord.find({ date })
           .select(
             'grade section rollNo name restrictionType restrictionReason pendingSubjects ' +
@@ -6523,7 +6567,30 @@ export function buildRecordsRouter({
         EntrySection.find({ date }).lean(),
         Section.find({}).select('grade section teacher').lean(),
         SectionNc ? SectionNc.find({ date }).lean() : [],
+        DailyRecord.find({ date: { $lte: date }, ncCount: { $gt: 0 } })
+          .select('grade section rollNo name ncCount ncReason')
+          .sort({ date: 1 })
+          .lean(),
       ])
+
+      // Every NC still standing, class by class, so a student whose NC came
+      // on an earlier day is listed with the count left.
+      const ncTotalsByClass = new Map()
+      for (const row of ncTotals) {
+        const key = `${row.grade}:${row.section}`
+        if (!ncTotalsByClass.has(key)) ncTotalsByClass.set(key, new Map())
+        const perClass = ncTotalsByClass.get(key)
+        const total = perClass.get(row.rollNo) || {
+          rollNo: row.rollNo,
+          name: row.name,
+          count: 0,
+          reason: null,
+        }
+        total.count += Number(row.ncCount) || 0
+        if (row.ncReason) total.reason = row.ncReason
+        total.name = row.name || total.name
+        perClass.set(row.rollNo, total)
+      }
 
       const teacherBySection = new Map(
         sections.map((item) => [`${item.grade}:${item.section}`, item.teacher])
@@ -6584,17 +6651,16 @@ export function buildRecordsRouter({
         ).length
         const acknowledged = uploaded > 0 && pendingRows === 0
 
-        // Collect ncStudents from attendance ncFlag as well as coordinator rows mentioning NCs
+        // Every student who still carries an NC, whichever day it came on,
+        // plus any the coordinator listed on today's CC NC sheet.
         const ncStudentMap = new Map()
-        for (const row of mine) {
-          if (row.ncFlag) {
-            ncStudentMap.set(row.rollNo, {
-              rollNo: row.rollNo,
-              name: row.name,
-              reason: row.ncReason || 'Delayed arrival',
-              count: Number(row.ncCount) || 1,
-            })
-          }
+        for (const total of (ncTotalsByClass.get(`${grade}:${section}`)?.values() || [])) {
+          ncStudentMap.set(total.rollNo, {
+            rollNo: total.rollNo,
+            name: total.name,
+            reason: total.reason || 'Delayed arrival',
+            count: total.count,
+          })
         }
         for (const item of adminRows) {
           if (item.ncFlag && item.ncCount > 0 && !ncStudentMap.has(item.rollNo)) {
@@ -6735,31 +6801,29 @@ export function buildRecordsRouter({
       let reduceCount = 0
 
       if (reductions.length) {
-        const flagged = await DailyRecord.find({
-          date,
-          grade,
-          section,
-          rollNo: { $in: reducedRollNos },
-        })
-          .select('rollNo ncFlag ncCount restrictionReason')
-          .lean()
-        const flaggedByRoll = new Map(
-          flagged.map((row) => {
-            const parsed = parseNcCountFromDetail(row.restrictionReason)
-            const count = Number(row.ncCount) || (row.ncFlag ? 1 : parsed || 0)
-            return [row.rollNo, { record: row, count }]
-          })
+        // Every NC still standing counts, so a student whose NC came on an
+        // earlier day can be forgiven here too.
+        const [totals, sectionNc] = await Promise.all([
+          outstandingNcs({ grade, section, upTo: date, rollNos: reducedRollNos }),
+          SectionNc ? SectionNc.findOne({ date, grade, section }).lean() : null,
+        ])
+        const listedRolls = new Set(
+          (sectionNc?.students || [])
+            .map((roll) => String(roll || '').trim().toUpperCase())
+            .filter(Boolean)
         )
-        const missing = reducedRollNos.filter((rollNo) => {
-          const entry = flaggedByRoll.get(rollNo)
-          return !entry || entry.count < 1
-        })
+        const availableFor = (rollNo) =>
+          Math.max(
+            Number(totals.get(rollNo)?.count) || 0,
+            listedRolls.has(rollNo) ? 1 : 0
+          )
+
+        const missing = reducedRollNos.filter((rollNo) => availableFor(rollNo) < 1)
         if (missing.length) {
           throw httpError(400, `These students have no NC today: ${missing.join(', ')}.`)
         }
         for (const { rollNo, count } of reductions) {
-          const entry = flaggedByRoll.get(rollNo)
-          const available = entry?.count || 0
+          const available = availableFor(rollNo)
           if (count > available) {
             throw httpError(
               400,
@@ -6776,21 +6840,7 @@ export function buildRecordsRouter({
         }
 
         for (const { rollNo, count } of reductions) {
-          const entry = flaggedByRoll.get(rollNo)
-          const available = entry?.count || 1
-          const remaining = available - count
-          const update = remaining > 0
-            ? { $set: { ncCount: remaining, ncFlag: true } }
-            : { $set: { ncFlag: false, ncCount: 0, ncReason: null, ncAt: null } }
-          
-          // If the restriction reason itself was "Crossed 3 NCs", also clear or resolve the restriction if fully reduced
-          if (remaining === 0 && entry?.record?.restrictionType === 'exit' && /nc/i.test(entry?.record?.restrictionReason || '')) {
-            update.$set.resolutionStatus = 'resolved'
-            update.$set.resolvedOn = date
-            update.$set.resolutionNote = 'NCs reduced and cleared by Super Admin'
-          }
-
-          await DailyRecord.updateOne({ date, grade, section, rollNo }, update)
+          await reduceStudentNc({ date, grade, section, rollNo, count })
         }
       }
 
