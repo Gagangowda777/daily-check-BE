@@ -3585,7 +3585,9 @@ export function buildRecordsRouter({
     }
 
     const remaining = available - amount
-    const fromList = amount > recordCount && listed
+    // Nothing is left on the student, so the CC NC sheet stops listing them;
+    // a listed student with a zero count would read as one NC on that screen.
+    const fromList = remaining === 0 && listed
     if (sectionNc) {
       const patch = {}
       if (fromList) {
@@ -5130,8 +5132,10 @@ export function buildRecordsRouter({
         res.status(404).json({ error: `No student with roll number ${rollNo}` })
         return
       }
+      // The NCs still standing for this student up to the day being viewed.
+      const upTo = req.query.date || todayIso()
 
-      const [activeRestrictions, repeatResolutions, busLateHistory, recent] = await Promise.all([
+      const [activeRestrictions, repeatResolutions, busLateHistory, recent, ncTotals] = await Promise.all([
         DailyRecord.find({
           rollNo,
           resolutionStatus: { $in: ['pending', 'acknowledged', 'absent', 'excused'] },
@@ -5151,9 +5155,17 @@ export function buildRecordsRouter({
           .limit(7)
           .select('-_id date attendance restrictionReason resolutionStatus')
           .lean(),
+        outstandingNcs({ grade: student.grade, section: student.section, upTo, rollNos: [rollNo] }),
       ])
 
-      res.json({ student, activeRestrictions, repeatResolutions, busLateHistory, recent })
+      res.json({
+        student,
+        activeRestrictions,
+        repeatResolutions,
+        busLateHistory,
+        recent,
+        ncCount: Number(ncTotals.get(rollNo)?.count) || 0,
+      })
     })
   )
 
@@ -6436,7 +6448,15 @@ export function buildRecordsRouter({
         'Data entry: NC given',
         `${rollNo}: ${count} NC(s) by ${author}`
       )
-      res.json({ ok: true, rollNo, date: day, ncCount: record?.ncCount ?? count })
+      // The count the profile shows is every NC still standing, not only the
+      // ones added today.
+      const totals = await outstandingNcs({ grade, section, upTo: day, rollNos: [rollNo] })
+      res.json({
+        ok: true,
+        rollNo,
+        date: day,
+        ncCount: Number(totals.get(rollNo)?.count) || Number(record?.ncCount) || count,
+      })
     })
   )
 
