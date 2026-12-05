@@ -6411,7 +6411,7 @@ export function buildRecordsRouter({
       if (!student) throw httpError(404, 'That roll number is not on the master roster.')
       const { grade, section } = student
 
-      const record = await DailyRecord.findOneAndUpdate(
+      await DailyRecord.findOneAndUpdate(
         { date: day, rollNo },
         {
           $set: { ncFlag: true, ncReason: reason, ncAt: nowClock() },
@@ -6451,12 +6451,7 @@ export function buildRecordsRouter({
       // The count the profile shows is every NC still standing, not only the
       // ones added today.
       const totals = await outstandingNcs({ grade, section, upTo: day, rollNos: [rollNo] })
-      res.json({
-        ok: true,
-        rollNo,
-        date: day,
-        ncCount: Number(totals.get(rollNo)?.count) || Number(record?.ncCount) || count,
-      })
+      res.json({ ok: true, rollNo, date: day, ncCount: Number(totals.get(rollNo)?.count) || count })
     })
   )
 
