@@ -6384,6 +6384,62 @@ export function buildRecordsRouter({
     })
   )
 
+  // A scanned ID card gives its NCs from the student's own row, so the count
+  // grows by any number and the section's NC sheet follows it.
+  router.post(
+    '/datasheet/nc/give',
+    api(async (req, res) => {
+      const day = req.body?.date || todayIso()
+      const rollNo = String(req.body?.rollNo || '').trim().toUpperCase()
+      if (!rollNo) throw httpError(400, 'Scan or type the student roll number.')
+      const count = Math.max(1, Math.round(Number(req.body?.count) || 1))
+      const reason = String(req.body?.reason || '').trim() || 'Coordinator NC'
+
+      const student = await Student.findOne({ rollNo }).lean()
+      if (!student) throw httpError(404, 'That roll number is not on the master roster.')
+      const { grade, section } = student
+
+      const record = await DailyRecord.findOneAndUpdate(
+        { date: day, rollNo },
+        {
+          $set: { ncFlag: true, ncReason: reason, ncAt: nowClock() },
+          $inc: { ncCount: count },
+          $setOnInsert: {
+            date: day,
+            student: student._id,
+            name: student.name,
+            grade,
+            section,
+            attendance: 'present',
+            busRoute: student.busRoute,
+            busLate: false,
+          },
+        },
+        { upsert: true, new: true }
+      ).lean()
+
+      const author = req.user?.name || req.user?.email || 'Coordinator'
+      if (SectionNc) {
+        await SectionNc.findOneAndUpdate(
+          { date: day, grade, section },
+          { $inc: { count }, $addToSet: { students: rollNo }, $set: { author } },
+          { upsert: true, setDefaultsOnInsert: true }
+        )
+      }
+      await EntrySection.updateOne(
+        { date: day, grade, section, ncCount: { $ne: null } },
+        { $inc: { ncCount: count } }
+      )
+
+      await writeAudit(
+        AuditLog,
+        'Data entry: NC given',
+        `${rollNo}: ${count} NC(s) by ${author}`
+      )
+      res.json({ ok: true, rollNo, date: day, ncCount: record?.ncCount ?? count })
+    })
+  )
+
   // ---- super admin: final approval of the acknowledged upload --------------
 
   router.get(
