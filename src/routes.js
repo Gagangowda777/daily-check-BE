@@ -4115,7 +4115,7 @@ export function buildRecordsRouter({
   // a few hundred kilobytes, so those screens ask for counts only.
   const transportDay = async (date, { lite = false } = {}) => {
     const settings = await loadSettings(Settings)
-    const [logs, records] = await Promise.all([
+    const [logs, records, latestSchedules] = await Promise.all([
       BusLog.find({ date }).sort({ route: 1 }).lean(),
       lite
         ? DailyRecord.aggregate([
@@ -4125,7 +4125,18 @@ export function buildRecordsRouter({
         : DailyRecord.find({ date, busRoute: { $ne: null } })
             .select('rollNo name grade section busRoute busLate rider attendance')
             .lean(),
+      // A day's log is created without a timetable, so the newest schedule
+      // saved for a route is what the sheet shows until the route is edited.
+      BusLog.aggregate([
+        { $match: { scheduledTime: { $ne: null } } },
+        { $sort: { date: -1 } },
+        { $group: { _id: '$route', scheduledTime: { $first: '$scheduledTime' } } },
+      ]),
     ])
+
+    const storedSchedules = new Map(
+      latestSchedules.map((row) => [String(row._id).toUpperCase(), row.scheduledTime])
+    )
 
     const roster = new Map()
     const riderCounts = new Map()
@@ -4165,7 +4176,12 @@ export function buildRecordsRouter({
 
       return {
         route: log.route,
-        scheduledTime: routeScheduleFor(settings, log.route, log.scheduledTime) || null,
+        scheduledTime:
+          routeScheduleFor(
+            settings,
+            log.route,
+            storedSchedules.get(log.route) || log.scheduledTime
+          ) || null,
         arrivalTime: log.arrivalTime || null,
         cutoff,
         status,
@@ -5896,6 +5912,23 @@ export function buildRecordsRouter({
         .select('_id rollNo name grade section busRoute')
         .lean()
       const studentMap = new Map(students.map((student) => [student.rollNo, student]))
+      // Saving the sheet again must not undo a class teacher's acknowledgement
+      // of a restriction that has not changed, so the row as it stands is read
+      // first and only a fresh restriction loses its acknowledgement.
+      const existing = rollNos.length
+        ? await DailyRecord.find({ date: day, rollNo: { $in: rollNos } })
+            .select('rollNo restrictionType restrictionReason')
+            .lean()
+        : []
+      const existingMap = new Map(existing.map((row) => [row.rollNo, row]))
+      const ackReset = (rollNo, type, reason) => {
+        const before = existingMap.get(rollNo)
+        const unchanged =
+          before &&
+          before.restrictionType === type &&
+          (before.restrictionReason || '') === (reason || '')
+        return unchanged ? {} : { uploadAcknowledgedAt: null, uploadAcknowledgedBy: null }
+      }
       const errors = []
       let saved = 0
       const ops = []
@@ -5903,6 +5936,7 @@ export function buildRecordsRouter({
       // A row the coordinator deleted from the sheet is cleared from the
       // register for that day only; other days keep their history.
       const clearedRolls = removedRolls.filter((rollNo) => studentMap.has(rollNo))
+      let cleared = 0
       if (clearedRolls.length) {
         await DailyRecord.updateMany(
           { date: day, rollNo: { $in: clearedRolls }, restrictionType: sheet },
@@ -5918,7 +5952,9 @@ export function buildRecordsRouter({
             },
           }
         )
-        saved += clearedRolls.length
+        // Cleared rows are reported as removed, not as rows saved: the sheet
+        // no longer holds them after the save.
+        cleared += clearedRolls.length
       }
 
       for (const row of rows) {
@@ -5948,8 +5984,7 @@ export function buildRecordsRouter({
                   resolutionStatus: status,
                   resolvedOn: resolved ? day : null,
                   // A fresh upload has to be acknowledged again.
-                  uploadAcknowledgedAt: null,
-                  uploadAcknowledgedBy: null,
+                  ...ackReset(rollNo, 'exit', reason),
                 },
                 $setOnInsert: insertDefaults(day, student),
               },
@@ -5961,20 +5996,20 @@ export function buildRecordsRouter({
             .split(/[,;/+]+/)
             .map((item) => item.trim())
             .filter(Boolean)
+          const entryReason = subjects.length ? subjects.join(', ') : 'All Subjects'
           ops.push({
             updateOne: {
               filter: { date: day, rollNo },
               update: {
                 $set: {
                   restrictionType: 'entry',
-                  restrictionReason: subjects.length ? subjects.join(', ') : 'All Subjects',
+                  restrictionReason: entryReason,
                   pendingSubjects: subjects.length ? subjects : ['All Subjects'],
                   restrictionUntilResolved: false,
                   restrictionEndDate: null,
                   resolutionStatus: 'pending',
                   resolvedOn: null,
-                  uploadAcknowledgedAt: null,
-                  uploadAcknowledgedBy: null,
+                  ...ackReset(rollNo, 'entry', entryReason),
                 },
                 $setOnInsert: insertDefaults(day, student),
               },
@@ -6031,7 +6066,7 @@ export function buildRecordsRouter({
       // but the screen flags it as late.
       const late = day === todayIso() && clockNow() > toMinutes(ENTRY_CUTOFF)
 
-      res.json({ ok: true, saved, errors, repeats, cutoff: ENTRY_CUTOFF, late })
+      res.json({ ok: true, saved, cleared, errors, repeats, cutoff: ENTRY_CUTOFF, late })
     })
   )
 
