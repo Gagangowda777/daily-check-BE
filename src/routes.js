@@ -4115,7 +4115,8 @@ export function buildRecordsRouter({
   // a few hundred kilobytes, so those screens ask for counts only.
   const transportDay = async (date, { lite = false } = {}) => {
     const settings = await loadSettings(Settings)
-    const [logs, records, latestSchedules] = await Promise.all([
+    let logs = null
+    const [loadedLogs, records, latestSchedules] = await Promise.all([
       BusLog.find({ date }).sort({ route: 1 }).lean(),
       lite
         ? DailyRecord.aggregate([
@@ -4147,6 +4148,38 @@ export function buildRecordsRouter({
       }
       if (!roster.has(record.busRoute)) roster.set(record.busRoute, [])
       roster.get(record.busRoute).push(record)
+    }
+
+    logs = loadedLogs
+    // A route that gains its first riders after the day was materialised (a
+    // new student, or a move from the route manager) still has to appear on
+    // the desk, so its log row is created here rather than the next day.
+    const riderRoutes = [...(lite ? riderCounts.keys() : roster.keys())]
+    const logged = new Set(logs.map((log) => log.route))
+    const unlogged = riderRoutes.filter((route) => !logged.has(route))
+    if (unlogged.length) {
+      await BusLog.bulkWrite(
+        unlogged.map((route) => ({
+          updateOne: {
+            filter: { date, route },
+            update: {
+              $setOnInsert: {
+                date,
+                route,
+                arrivalTime: null,
+                scheduledTime: null,
+                late: false,
+                affectedStudents: lite
+                  ? riderCounts.get(route) || 0
+                  : (roster.get(route) || []).length,
+              },
+            },
+            upsert: true,
+          },
+        })),
+        { ordered: false }
+      )
+      logs = await BusLog.find({ date }).sort({ route: 1 }).lean()
     }
 
     const routes = logs.map((log) => {
@@ -4434,9 +4467,12 @@ export function buildRecordsRouter({
       student.busRoute = targetRoute
       await student.save()
 
+      // Only the day being worked on follows the new route: rewriting every
+      // past row would move the student's late history to a route they never
+      // rode and clear it. Today's late flag comes from the new route's log.
       await DailyRecord.updateMany(
-        { rollNo },
-        { $set: { busRoute: targetRoute, busLate: false } }
+        { rollNo, date: { $gte: todayIso() } },
+        { $set: { busRoute: targetRoute } }
       )
       if (targetRoute) await syncRouteLogs(todayIso(), [targetRoute])
 
@@ -4477,12 +4513,39 @@ export function buildRecordsRouter({
       const clearName = String(name).trim().slice(0, 80)
       if (clearName.length < 2) throw httpError(400, 'Enter the student name.')
 
-      const exists = await Student.findOne({ rollNo: normRoll }).lean()
+      const exists = await Student.findOne({ rollNo: normRoll })
       if (exists) {
-        throw httpError(
-          400,
-          `${normRoll} is already on the roster as ${exists.name}. Rename that student instead.`
+        if (exists.busRoute) {
+          throw httpError(
+            400,
+            `${normRoll} is already on the roster as ${exists.name}. Rename that student instead.`
+          )
+        }
+        // The desk can take a student off every route, so the add form is also
+        // how that student is put back on one; the roster name and class stay.
+        exists.busRoute = route
+        await exists.save()
+        const day = todayIso()
+        await DailyRecord.updateMany(
+          { rollNo: normRoll, date: { $gte: day } },
+          { $set: { busRoute: route } }
         )
+        await syncRouteLogs(day, [route])
+        await writeAudit(
+          AuditLog,
+          'Student added to bus route',
+          `${normRoll}: ${exists.name} → ${route} (was off every route)`
+        )
+        res.json({
+          ok: true,
+          student: {
+            rollNo: exists.rollNo,
+            name: exists.name,
+            section: classLabelOf(exists.grade, exists.section),
+            busRoute: exists.busRoute,
+          },
+        })
+        return
       }
 
       const student = await Student.create({
@@ -4596,10 +4659,11 @@ export function buildRecordsRouter({
     }
 
     const settings = await loadSettings(Settings)
-    const cutoff = toMinutes(settings.busCutoff) || toMinutes(DEFAULT_BUS_CUTOFF)
     const logs = await BusLog.find({ date: day, route: { $in: wanted } }).lean()
     await Promise.all(
       logs.map((log) => {
+        // A route with its own cut-off decides on that cut-off, not the default.
+        const cutoff = toMinutes(routeCutoffFor(settings, log.route))
         const late =
           typeof log.overrideLate === 'boolean'
             ? log.overrideLate
