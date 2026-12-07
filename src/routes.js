@@ -6467,7 +6467,8 @@ export function buildRecordsRouter({
         DailyRecord.find({ date })
           .select(
             'grade section rollNo name restrictionType restrictionReason pendingSubjects ' +
-              'resolutionStatus handover attendance ncFlag ncCount ncReason'
+              'resolutionStatus handover handoverAt acknowledgedBy acknowledgedAt ' +
+              'attendance ncFlag ncCount ncReason'
           )
           .lean(),
         Student.aggregate([
@@ -6550,6 +6551,15 @@ export function buildRecordsRouter({
           (row) => (row.status || 'pending') === 'pending'
         ).length
         const acknowledged = uploaded > 0 && pendingRows === 0
+        // Rows are acknowledged one by one from the class register, so the
+        // section's acknowledgement time is the newest of those row marks.
+        const ackRow = mine
+          .filter((row) => row.acknowledgedAt || row.handoverAt)
+          .sort((a, b) =>
+            String(b.acknowledgedAt || b.handoverAt).localeCompare(
+              String(a.acknowledgedAt || a.handoverAt)
+            )
+          )[0]
 
         // Every student who still carries an NC, whichever day it came on,
         // plus any the coordinator listed on today's CC NC sheet.
@@ -6610,8 +6620,9 @@ export function buildRecordsRouter({
           rowCount: uploaded,
           pendingRows,
           teacherAcknowledged: acknowledged,
-          acknowledgedAt: doc?.adminAcknowledgedAt || null,
-          acknowledgedBy: doc?.adminAcknowledgedBy || null,
+          acknowledgedAt:
+            doc?.adminAcknowledgedAt || ackRow?.acknowledgedAt || ackRow?.handoverAt || null,
+          acknowledgedBy: doc?.adminAcknowledgedBy || ackRow?.acknowledgedBy || null,
           ncCount: effectiveNcCount,
           updatedInNe: effectiveUpdatedInNe,
           ncStudents,
@@ -6663,7 +6674,7 @@ export function buildRecordsRouter({
 
       const doc = await EntrySection.findOne({ date, grade, section }).lean()
       if (doc?.finalStatus === 'approved') {
-        throw httpError(400, 'This section is already approved for today.')
+        throw httpError(400, `This section is already approved for ${date}.`)
       }
 
       const uploaded = await DailyRecord.countDocuments({
@@ -6672,7 +6683,9 @@ export function buildRecordsRouter({
         section,
         restrictionType: { $in: ['exit', 'entry'] },
       })
-      if (uploaded === 0) throw httpError(400, 'Nothing was uploaded for this section today.')
+      if (uploaded === 0) {
+        throw httpError(400, `Nothing was uploaded for this section on ${date}.`)
+      }
 
       // The class teacher acknowledges the upload by setting a status on every
       // row; until then there is nothing final to approve.
