@@ -1306,13 +1306,25 @@ export function buildRecordsRouter({
   router.post(
     '/messages',
     api(async (req, res) => {
-      const { type, scope, sections = [], date, title, body } = req.body || {}
+      const {
+        type,
+        scope,
+        sections = [],
+        students = [],
+        exitTime = null,
+        date,
+        title,
+        body,
+      } = req.body || {}
 
       if (!MESSAGE_TYPES[type]) throw httpError(400, 'Choose a message type.')
       // A broadcast is posted on the broadcast board like an announcement,
       // never sent as a free-standing message.
       if (type === 'broadcast') {
         throw httpError(400, 'Post broadcasts on the Broadcast screen.')
+      }
+      if (type === 'update' && scope !== 'ALL') {
+        throw httpError(400, 'Updates are sent to all class leaders.')
       }
 
       const subject = String(title || '').trim() || MESSAGE_TYPES[type]
@@ -1346,6 +1358,40 @@ export function buildRecordsRouter({
         throw httpError(400, 'Choose a target audience.')
       }
 
+      let studentsBySection = new Map()
+      if (type === 'authorized-exit') {
+        if (!Array.isArray(students) || students.length === 0) {
+          throw httpError(400, 'Choose at least one student for the authorized exit.')
+        }
+        if (exitTime && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(exitTime))) {
+          throw httpError(400, 'Choose a valid exit time.')
+        }
+        const rollNos = [...new Set(students.map((rollNo) => String(rollNo).trim().toUpperCase()))]
+        const studentRows = await Student.find({ rollNo: { $in: rollNos } })
+          .select('rollNo name grade section')
+          .lean()
+        if (studentRows.length !== rollNos.length) {
+          throw httpError(400, 'One or more selected students are no longer on the roster.')
+        }
+        const targetKeys = new Set(targets.map((row) => `${row.grade}:${row.section}`))
+        for (const student of studentRows) {
+          const key = `${student.grade}:${student.section}`
+          if (!targetKeys.has(key)) {
+            throw httpError(400, 'Every selected student must belong to a selected class.')
+          }
+          const rows = studentsBySection.get(key) || []
+          rows.push({ rollNo: student.rollNo, name: student.name })
+          studentsBySection.set(key, rows)
+        }
+        targets = targets.filter((row) => studentsBySection.has(`${row.grade}:${row.section}`))
+        if (targets.length === 0) {
+          throw httpError(400, 'Choose at least one class containing a selected student.')
+        }
+        targetLabel = `Sections: ${targets
+          .map((row) => `${row.grade === 'PU1' ? '11' : '12'}${row.section}`)
+          .join(', ')}`
+      }
+
       const day = date || todayIso()
       const sentAt = istClock()
 
@@ -1368,46 +1414,54 @@ export function buildRecordsRouter({
         grade: row.grade,
         section: row.section,
         acknowledgedAt: null,
+        students: studentsBySection.get(`${row.grade}:${row.section}`) || [],
+        exitTime: type === 'authorized-exit' ? exitTime : null,
       }))
-      const teacherDocs = targets.map((row) => ({
-        ...shared,
-        grade: row.grade,
-        section: row.section,
-        readAt: null,
-      }))
+      const teacherDocs = ['update', 'authorized-exit'].includes(type)
+        ? []
+        : targets.map((row) => ({
+            ...shared,
+            grade: row.grade,
+            section: row.section,
+            readAt: null,
+          }))
 
       // Transport and gate only receive, so the same broadcast lands in their
       // inboxes as one row each.
-      const deskDocs = ['TRANSPORT', 'GATE'].map((toRole) => ({
-        date: day,
-        title: subject,
-        body: text,
-        fromRole: 'admin',
-        fromName: shared.sender,
-        fromEmail: shared.sentBy,
-        fromContext: 'Admin / Coordinator',
-        toRole,
-        grade: null,
-        section: null,
-        sentAt,
-        readAt: null,
-      }))
+      const deskDocs = ['update', 'authorized-exit'].includes(type)
+        ? []
+        : ['TRANSPORT', 'GATE'].map((toRole) => ({
+            date: day,
+            title: subject,
+            body: text,
+            fromRole: 'admin',
+            fromName: shared.sender,
+            fromEmail: shared.sentBy,
+            fromContext: 'Admin / Coordinator',
+            toRole,
+            grade: null,
+            section: null,
+            sentAt,
+            readAt: null,
+          }))
 
-      await Promise.all([
-        LeaderMessage.insertMany(leaderDocs, { ordered: false }),
-        TeacherNotice.insertMany(teacherDocs, { ordered: false }),
-        InboxMessage.insertMany(deskDocs, { ordered: false }),
-      ])
+      const writes = [LeaderMessage.insertMany(leaderDocs, { ordered: false })]
+      if (teacherDocs.length) writes.push(TeacherNotice.insertMany(teacherDocs, { ordered: false }))
+      if (deskDocs.length) writes.push(InboxMessage.insertMany(deskDocs, { ordered: false }))
+      await Promise.all(writes)
 
       await writeAudit(
         AuditLog,
         'Message sent',
-        `${subject} (${MESSAGE_TYPES[type]}) → ${targetLabel} (${leaderDocs.length} section(s), leaders + teachers)`
+        `${subject} (${MESSAGE_TYPES[type]}) → ${targetLabel} (${leaderDocs.length} section(s), leaders${
+          teacherDocs.length ? ' + teachers' : ''
+        })`
       )
       res.status(201).json({
         date: day,
         sent: leaderDocs.length,
         teachers: teacherDocs.length,
+        recipients: leaderDocs.length,
         target: targetLabel,
         type,
         title: subject,
@@ -1423,8 +1477,10 @@ export function buildRecordsRouter({
       const account = String(req.user?.email || '').trim()
       const titleQuery = String(req.query.q || '').trim()
       const day = String(req.query.date || '').trim()
+      const type = String(req.query.type || '').trim()
       const sortOldest = String(req.query.sort || '').toLowerCase() === 'oldest'
-      const lookingUp = Boolean(titleQuery || day || sortOldest)
+      const lookingUp = Boolean(titleQuery || day || type || sortOldest)
+      if (type && !MESSAGE_TYPES[type]) throw httpError(400, 'Choose a valid message type.')
 
       const filter = account
         ? { $or: [{ sentBy: account }, { sentBy: null }, { sentBy: { $exists: false } }] }
@@ -1433,6 +1489,7 @@ export function buildRecordsRouter({
       // announcement sheet, not in this broadcast outbox.
       filter.announcementId = null
       if (day) filter.date = day
+      if (type) filter.type = type
       if (titleQuery) filter.title = { $regex: escapeRegex(titleQuery), $options: 'i' }
 
       const docs = await LeaderMessage.find(filter)
@@ -1470,6 +1527,8 @@ export function buildRecordsRouter({
             read: 0,
             teacherRead: 0,
             teacherTotal: 0,
+            students: [],
+            exitTime: doc.exitTime || null,
           }
           groups.set(key, group)
         }
@@ -1485,6 +1544,12 @@ export function buildRecordsRouter({
           seenAt: doc.seenAt || null,
           readAt: doc.seenAt || doc.acknowledgedAt || null,
           readBy: doc.seenBy || doc.acknowledgedBy || null,
+          seenAt: doc.seenAt || null,
+          seenBy: doc.seenBy || null,
+          acknowledgedAt: doc.acknowledgedAt || null,
+          acknowledgedBy: doc.acknowledgedBy || null,
+          students: doc.students || [],
+          exitTime: doc.exitTime || null,
           teacherReadAt: null,
           teacherReadBy: null,
         })
@@ -1555,6 +1620,8 @@ export function buildRecordsRouter({
     fromName: doc.fromName || 'Daily Check',
     fromRole: doc.fromRole || 'admin',
     fromContext: doc.fromContext || null,
+    grade: doc.grade || null,
+    section: doc.section || null,
     toAll: Boolean(doc.toAll),
     audioUrl: doc.audioUrl || null,
     audioDuration: doc.audioDuration || null,
@@ -1807,6 +1874,10 @@ export function buildRecordsRouter({
               at: message.createdAt ? new Date(message.createdAt).toISOString() : null,
               type: message.type,
               typeLabel: MESSAGE_TYPES[message.type] || message.type,
+              students: message.students || [],
+              exitTime: message.exitTime || null,
+              acknowledgedAt: message.acknowledgedAt || null,
+              acknowledgedBy: message.acknowledgedBy || null,
               announcementId: message.announcementId
                 ? String(message.announcementId)
                 : null,
@@ -1921,6 +1992,43 @@ export function buildRecordsRouter({
       }
 
       throw httpError(400, 'Unknown message.')
+    })
+  )
+
+  router.post(
+    '/messages/inbox/:id/acknowledge',
+    api(async (req, res) => {
+      const user = req.user || {}
+      if (user.role !== 'leader') {
+        throw httpError(403, 'Only the class leader can acknowledge an authorized exit.')
+      }
+      const id = String(req.params.id || '')
+      if (!/^[0-9a-f]{24}$/i.test(id)) throw httpError(400, 'Unknown message.')
+      const message = await LeaderMessage.findOne({
+        _id: id,
+        grade: user.grade,
+        section: user.section,
+        type: 'authorized-exit',
+      })
+      if (!message) throw httpError(404, 'That authorized exit is not in your inbox.')
+      if (!message.acknowledgedAt) {
+        const acknowledgedAt = istClockSeconds()
+        message.acknowledgedAt = acknowledgedAt
+        message.acknowledgedBy = user.name || 'Class Leader'
+        if (!message.seenAt) {
+          message.seenAt = acknowledgedAt
+          message.seenOn = new Date().toLocaleDateString('en-CA', { timeZone: IST })
+          message.seenStamp = new Date()
+          message.seenBy = message.acknowledgedBy
+          message.seenByEmail = user.email || null
+        }
+        await message.save()
+      }
+      res.json({
+        ok: true,
+        acknowledgedAt: message.acknowledgedAt,
+        acknowledgedBy: message.acknowledgedBy,
+      })
     })
   )
 
@@ -3980,6 +4088,11 @@ export function buildRecordsRouter({
     status: record.extraClassStatus || null,
     markedAt: record.extraClassMarkedAt || null,
     markedBy: record.extraClassMarkedBy || null,
+    approvalId: record.extraClassApprovalId || null,
+    ncReduced: record.extraClassNcReduced,
+    approvalStatus: record.extraClassApprovalStatus || null,
+    approvedAt: record.extraClassApprovedAt || null,
+    approvedBy: record.extraClassApprovedBy || null,
   })
 
   router.get(
@@ -4042,12 +4155,70 @@ export function buildRecordsRouter({
         record.extraClassMarkedAt = nowClock()
         record.extraClassMarkedBy = by
       }
+      if (wanted !== 'attended') {
+        record.extraClassApprovalId = null
+        record.extraClassNcReduced = null
+        record.extraClassApprovalStatus = null
+        record.extraClassApprovedAt = null
+        record.extraClassApprovedBy = null
+      }
       await record.save()
 
       await writeAudit(
         AuditLog,
         'Extra class turnout',
         `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ${wanted} for ${date} by ${by}`
+      )
+      res.json({ ok: true, row: extraClassRow(record) })
+    })
+  )
+
+  router.post(
+    '/disciplinary/extra-class/:rollNo/approval',
+    api(async (req, res) => {
+      const date = req.body?.date || todayIso()
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
+      const rawId = req.body?.uniqueId
+      if (!['string', 'number'].includes(typeof rawId) || !String(rawId).trim()) {
+        throw httpError(400, 'Enter the unique ID.')
+      }
+      const approvalId = String(rawId).trim()
+      if (approvalId.length > 100) throw httpError(400, 'Keep the unique ID under 100 characters.')
+
+      const status = String(req.body?.status || '')
+      if (!['acknowledged', 'absent', 'excused'].includes(status)) {
+        throw httpError(400, 'Choose Acknowledged, Absent, or Excused.')
+      }
+
+      const record = await DailyRecord.findOne({
+        date,
+        rollNo,
+        restrictionType: 'exit',
+        resolutionStatus: 'acknowledged',
+        extraClassStatus: 'attended',
+      })
+      if (!record) {
+        throw httpError(404, 'That student is not on the approval list for this date.')
+      }
+
+      const isNcReason = /(?:\bncs?\b|non[-\s]?compliance)/i.test(record.restrictionReason || '')
+      const ncReduced = req.body?.ncReduced
+      if (isNcReason && typeof ncReduced !== 'boolean') {
+        throw httpError(400, 'Confirm whether you reduced the NC.')
+      }
+
+      const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
+      record.extraClassApprovalId = approvalId
+      record.extraClassNcReduced = isNcReason ? ncReduced : null
+      record.extraClassApprovalStatus = status
+      record.extraClassApprovedAt = nowClock()
+      record.extraClassApprovedBy = by
+      await record.save()
+
+      await writeAudit(
+        AuditLog,
+        'Extra class approval submitted',
+        `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ${status}; ID ${approvalId} for ${date} by ${by}`
       )
       res.json({ ok: true, row: extraClassRow(record) })
     })

@@ -70,6 +70,15 @@ const dailyRecordSchema = new mongoose.Schema(
     },
     extraClassMarkedAt: { type: String, default: null },
     extraClassMarkedBy: { type: String, default: null },
+    extraClassApprovalId: { type: String, default: null },
+    extraClassNcReduced: { type: Boolean, default: null },
+    extraClassApprovalStatus: {
+      type: String,
+      enum: ['acknowledged', 'absent', 'excused', null],
+      default: null,
+    },
+    extraClassApprovedAt: { type: String, default: null },
+    extraClassApprovedBy: { type: String, default: null },
   },
   { timestamps: true }
 )
