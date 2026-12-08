@@ -85,6 +85,7 @@ const INBOX_TARGETS = {
 }
 
 const classLabelOf = (grade, section) => `${grade === 'PU1' ? '11' : '12'}${section}`
+const isNcReason = (reason = '') => /(?:\bncs?\b|non[-\s]?compliance)/i.test(reason)
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -3639,7 +3640,7 @@ export function buildRecordsRouter({
 
   // An NC can be forgiven, by the class teacher or the coordinator: the
   // student's own count drops first, then the section's tracker follows it.
-  const reduceStudentNc = async ({ date, grade, section, rollNo, count }) => {
+  const reduceStudentNc = async ({ date, grade, section, rollNo, count, resolveExit = true }) => {
     const amount = Math.floor(Number(count))
     if (!rollNo) throw httpError(400, 'Pick the student whose NC should be reduced.')
     if (!Number.isFinite(amount) || amount < 1) {
@@ -3680,6 +3681,7 @@ export function buildRecordsRouter({
         ? { ncCount: rest, ncFlag: true }
         : { ncCount: 0, ncFlag: false, ncReason: null, ncAt: null }
       if (
+        resolveExit &&
         rest === 0 &&
         record.restrictionType === 'exit' &&
         /nc/i.test(record.restrictionReason || '')
@@ -4107,7 +4109,45 @@ export function buildRecordsRouter({
         .sort({ grade: 1, section: 1, rollNo: 1 })
         .lean()
 
-      const rows = records.map(extraClassRow)
+      const ncRowsBySection = new Map()
+      for (const record of records) {
+        if (!isNcReason(record.restrictionReason)) continue
+        const key = `${record.grade}:${record.section}`
+        const group = ncRowsBySection.get(key) || []
+        group.push(record)
+        ncRowsBySection.set(key, group)
+      }
+
+      const ncCounts = new Map()
+      await Promise.all(
+        [...ncRowsBySection.entries()].map(async ([key, sectionRows]) => {
+          const [grade, section] = key.split(':')
+          const rollNos = sectionRows.map((record) => record.rollNo)
+          const [totals, sectionNc] = await Promise.all([
+            outstandingNcs({ grade, section, upTo: date, rollNos }),
+            SectionNc
+              ? SectionNc.findOne({ date, grade, section }).select('students').lean()
+              : null,
+          ])
+          const listed = new Set(
+            (sectionNc?.students || []).map((rollNo) => String(rollNo).trim().toUpperCase())
+          )
+          for (const rollNo of rollNos) {
+            const count = Number(totals.get(rollNo)?.count) || 0
+            ncCounts.set(
+              `${key}:${rollNo}`,
+              Math.max(count, listed.has(rollNo) ? 1 : 0)
+            )
+          }
+        })
+      )
+
+      const rows = records.map((record) => ({
+        ...extraClassRow(record),
+        ncCount: isNcReason(record.restrictionReason)
+          ? ncCounts.get(`${record.grade}:${record.section}:${record.rollNo}`) || 0
+          : null,
+      }))
       const attended = rows.filter((row) => row.status === 'attended').length
       const missed = rows.filter((row) => row.status === 'missed').length
 
@@ -4185,8 +4225,40 @@ export function buildRecordsRouter({
       const approvalId = String(rawId).trim()
       if (approvalId.length > 100) throw httpError(400, 'Keep the unique ID under 100 characters.')
 
+      const record = await DailyRecord.findOne({
+        date,
+        rollNo,
+        restrictionType: 'exit',
+        resolutionStatus: 'acknowledged',
+        extraClassStatus: 'attended',
+      })
+      if (!record) {
+        throw httpError(404, 'That student is not on the approval list for this date.')
+      }
+
+      const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
+      record.extraClassApprovalId = approvalId
+      if (!isNcReason(record.restrictionReason)) record.extraClassNcReduced = null
+      record.extraClassApprovedAt = nowClock()
+      record.extraClassApprovedBy = by
+      await record.save()
+
+      await writeAudit(
+        AuditLog,
+        'Extra class approval submitted',
+        `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ID ${approvalId} for ${date} by ${by}`
+      )
+      res.json({ ok: true, row: extraClassRow(record) })
+    })
+  )
+
+  router.post(
+    '/disciplinary/extra-class/:rollNo/approval/status',
+    api(async (req, res) => {
+      const date = req.body?.date || todayIso()
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
       const status = String(req.body?.status || '')
-      if (!['acknowledged', 'absent', 'excused'].includes(status)) {
+      if (status && !['acknowledged', 'absent', 'excused'].includes(status)) {
         throw httpError(400, 'Choose Acknowledged, Absent, or Excused.')
       }
 
@@ -4201,26 +4273,56 @@ export function buildRecordsRouter({
         throw httpError(404, 'That student is not on the approval list for this date.')
       }
 
-      const isNcReason = /(?:\bncs?\b|non[-\s]?compliance)/i.test(record.restrictionReason || '')
-      const ncReduced = req.body?.ncReduced
-      if (isNcReason && typeof ncReduced !== 'boolean') {
-        throw httpError(400, 'Confirm whether you reduced the NC.')
-      }
-
       const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
-      record.extraClassApprovalId = approvalId
-      record.extraClassNcReduced = isNcReason ? ncReduced : null
-      record.extraClassApprovalStatus = status
-      record.extraClassApprovedAt = nowClock()
-      record.extraClassApprovedBy = by
+      record.extraClassApprovalStatus = status || null
+      record.extraClassApprovedAt = status ? nowClock() : null
+      record.extraClassApprovedBy = status ? by : null
       await record.save()
 
       await writeAudit(
         AuditLog,
-        'Extra class approval submitted',
-        `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ${status}; ID ${approvalId} for ${date} by ${by}`
+        'Extra class approval status',
+        `${record.rollNo} ${classLabelOf(record.grade, record.section)}: ${status || 'pending'} for ${date} by ${by}`
       )
-      res.json({ ok: true, row: extraClassRow(record) })
+      res.json({ ok: true, status: record.extraClassApprovalStatus })
+    })
+  )
+
+  router.post(
+    '/disciplinary/extra-class/:rollNo/approval/reduce-nc',
+    api(async (req, res) => {
+      const date = req.body?.date || todayIso()
+      const rollNo = String(req.params.rollNo || '').trim().toUpperCase()
+      const record = await DailyRecord.findOne({
+        date,
+        rollNo,
+        restrictionType: 'exit',
+        resolutionStatus: 'acknowledged',
+        extraClassStatus: 'attended',
+      })
+      if (!record) {
+        throw httpError(404, 'That student is not on the approval list for this date.')
+      }
+      if (!isNcReason(record.restrictionReason)) {
+        throw httpError(400, 'NC reduction is only available for NC-related students.')
+      }
+
+      const result = await reduceStudentNc({
+        date,
+        grade: record.grade,
+        section: record.section,
+        rollNo,
+        count: 1,
+        resolveExit: false,
+      })
+      const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
+      await DailyRecord.updateOne({ _id: record._id }, { $set: { extraClassNcReduced: true } })
+      await writeAudit(
+        AuditLog,
+        'Extra class NC reduced',
+        `${rollNo} ${classLabelOf(record.grade, record.section)}: 1 NC reduced, ${result.remaining} left for ${date} by ${by}`
+      )
+      res.json({ ok: true, ncCount: result.remaining })
     })
   )
 
