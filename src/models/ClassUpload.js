@@ -27,15 +27,15 @@ const classUploadSchema = new mongoose.Schema(
     label: { type: String, required: true }, // "11A"
     // The first photo is kept here as the single link older screens read; a
     // class can send several photos for one announcement, all listed below.
-    photoUrl: { type: String, required: true },
-    photoPublicId: { type: String, required: true },
+    photoUrl: { type: String, default: null },
+    photoPublicId: { type: String, default: null },
     photos: {
       type: [
         {
           url: { type: String, required: true },
           publicId: { type: String, required: true },
           bytes: { type: Number, default: 0 },
-          uploadedAt: { type: Date, default: Date.now },
+          uploadedAt: { type: Date, default: null },
         },
       ],
       default: [],

@@ -56,6 +56,9 @@ const leaderMessageSchema = new mongoose.Schema(
     // as read in reports.
     acknowledgedAt: { type: String, default: null }, // HH:MM[:SS]
     acknowledgedBy: { type: String, default: null },
+    actionTakenAt: { type: Date, default: null },
+    actionTakenBy: { type: String, default: null },
+    actionTakenByEmail: { type: String, default: null },
   },
   { timestamps: true }
 )

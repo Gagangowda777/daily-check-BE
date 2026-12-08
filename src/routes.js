@@ -470,8 +470,9 @@ export function buildRecordsRouter({
             ? upload.photos.map((photo) => photo.url)
             : [upload.photoUrl]
           ).filter(Boolean),
-          at: istClock(upload.uploadedAt),
+          at: upload.uploadedAt ? istClock(upload.uploadedAt) : null,
           by: upload.uploadedBy || null,
+          byEmail: upload.uploadedByEmail || null,
           note: upload.note || '',
         })
       }
@@ -534,6 +535,7 @@ export function buildRecordsRouter({
           photoUrls: photo?.urls || (photo?.url ? [photo.url] : []),
           photoAt: photo?.at || null,
           photoBy: photo?.by || null,
+          photoByEmail: photo?.byEmail || null,
           photoNote: photo?.note || null,
         }
       })
@@ -1547,8 +1549,10 @@ export function buildRecordsRouter({
           readBy: doc.seenBy || doc.acknowledgedBy || null,
           seenAt: doc.seenAt || null,
           seenBy: doc.seenBy || null,
+          seenByEmail: doc.seenByEmail || null,
           acknowledgedAt: doc.acknowledgedAt || null,
           acknowledgedBy: doc.acknowledgedBy || null,
+          acknowledgedByEmail: doc.actionTakenByEmail || null,
           students: doc.students || [],
           exitTime: doc.exitTime || null,
           teacherReadAt: null,
@@ -1879,12 +1883,14 @@ export function buildRecordsRouter({
               exitTime: message.exitTime || null,
               acknowledgedAt: message.acknowledgedAt || null,
               acknowledgedBy: message.acknowledgedBy || null,
+              actionTakenByEmail: message.actionTakenByEmail || null,
               announcementId: message.announcementId
                 ? String(message.announcementId)
                 : null,
               uploadUrl: upload?.photoUrl || null,
-              uploadAt: upload ? istClock(upload.uploadedAt) : null,
+              uploadAt: upload?.uploadedAt ? istClock(upload.uploadedAt) : null,
               uploadBy: upload?.uploadedBy || null,
+              uploadByEmail: upload?.uploadedByEmail || null,
               uploadKind: upload?.kind || null,
               mine: false,
             }
@@ -1955,7 +1961,7 @@ export function buildRecordsRouter({
         if (role !== 'leader') {
           throw httpError(403, 'Only the class leader can read that message.')
         }
-        const doc = await LeaderMessage.findOne({
+        let doc = await LeaderMessage.findOne({
           _id: id,
           grade: user.grade,
           section: user.section,
@@ -1966,12 +1972,20 @@ export function buildRecordsRouter({
         // open never rewrites the first view.
         if (!doc.seenAt) {
           const openedAt = new Date()
-          doc.seenAt = istClockSeconds(openedAt)
-          doc.seenOn = openedAt.toLocaleDateString('en-CA', { timeZone: IST })
-          doc.seenStamp = openedAt
-          doc.seenBy = user.name || 'Class Leader'
-          doc.seenByEmail = user.email || null
-          await doc.save()
+          const firstView = await LeaderMessage.findOneAndUpdate(
+            { _id: doc._id, seenAt: null },
+            {
+              $set: {
+                seenAt: istClockSeconds(openedAt),
+                seenOn: openedAt.toLocaleDateString('en-CA', { timeZone: IST }),
+                seenStamp: openedAt,
+                seenBy: user.name || 'Class Leader',
+                seenByEmail: user.email || null,
+              },
+            },
+            { new: true }
+          )
+          doc = firstView || (await LeaderMessage.findById(doc._id))
         }
         // An announcement message doubles as the announcement's read record:
         // opening it marks the class as having viewed the announcement, which
@@ -2012,23 +2026,82 @@ export function buildRecordsRouter({
         type: 'authorized-exit',
       })
       if (!message) throw httpError(404, 'That authorized exit is not in your inbox.')
-      if (!message.acknowledgedAt) {
-        const acknowledgedAt = istClockSeconds()
-        message.acknowledgedAt = acknowledgedAt
-        message.acknowledgedBy = user.name || 'Class Leader'
-        if (!message.seenAt) {
-          message.seenAt = acknowledgedAt
-          message.seenOn = new Date().toLocaleDateString('en-CA', { timeZone: IST })
-          message.seenStamp = new Date()
-          message.seenBy = message.acknowledgedBy
-          message.seenByEmail = user.email || null
+      const email = String(user.email || '').trim()
+      if (
+        message.actionTakenByEmail &&
+        message.actionTakenByEmail.toLowerCase() !== email.toLowerCase()
+      ) {
+        throw httpError(409, `This authorized exit was already acknowledged by ${message.actionTakenByEmail}.`)
+      }
+      if (message.acknowledgedAt) {
+        res.json({
+          ok: true,
+          acknowledgedAt: message.acknowledgedAt,
+          acknowledgedBy: message.acknowledgedBy,
+          actionTakenByEmail: message.actionTakenByEmail || null,
+        })
+        return
+      }
+
+      const acknowledgedAt = istClockSeconds()
+      const acknowledgedBy = user.name || 'Class Leader'
+      const saved = await LeaderMessage.findOneAndUpdate(
+        {
+          _id: message._id,
+          grade: user.grade,
+          section: user.section,
+          type: 'authorized-exit',
+          acknowledgedAt: null,
+          actionTakenByEmail: message.actionTakenByEmail || null,
+        },
+        {
+          $set: {
+            acknowledgedAt,
+            acknowledgedBy,
+            actionTakenAt: new Date(),
+            actionTakenBy: acknowledgedBy,
+            actionTakenByEmail: email || null,
+          },
+        },
+        { new: true }
+      )
+      if (!saved) {
+        const latest = await LeaderMessage.findById(message._id).lean()
+        if (latest?.actionTakenByEmail && latest.actionTakenByEmail.toLowerCase() !== email.toLowerCase()) {
+          throw httpError(409, `This authorized exit was already acknowledged by ${latest.actionTakenByEmail}.`)
         }
-        await message.save()
+        if (!latest?.acknowledgedAt) {
+          throw httpError(409, 'Another class leader is acknowledging this authorized exit.')
+        }
+        res.json({
+          ok: true,
+          acknowledgedAt: latest.acknowledgedAt,
+          acknowledgedBy: latest.acknowledgedBy,
+          actionTakenByEmail: latest.actionTakenByEmail || null,
+        })
+        return
+      }
+
+      if (!message.seenAt) {
+        const openedAt = new Date()
+        await LeaderMessage.updateOne(
+          { _id: message._id, seenAt: null },
+          {
+            $set: {
+              seenAt: acknowledgedAt,
+              seenOn: openedAt.toLocaleDateString('en-CA', { timeZone: IST }),
+              seenStamp: openedAt,
+              seenBy: acknowledgedBy,
+              seenByEmail: email || null,
+            },
+          }
+        )
       }
       res.json({
         ok: true,
-        acknowledgedAt: message.acknowledgedAt,
-        acknowledgedBy: message.acknowledgedBy,
+        acknowledgedAt: saved.acknowledgedAt,
+        acknowledgedBy: saved.acknowledgedBy,
+        actionTakenByEmail: saved.actionTakenByEmail,
       })
     })
   )
@@ -2494,6 +2567,73 @@ export function buildRecordsRouter({
   // announcement, a screenshot for a broadcast. Both reuse the Cloudinary
   // upload helper and keep one row per message per class, so a re-upload
   // replaces that class's own file.
+  const claimClassUpload = async ({ messageId, date, title, kind, user, label }) => {
+    const key = { messageId, grade: user.grade, section: user.section }
+    const accountEmail = String(user.email || '').trim()
+    if (!accountEmail) throw httpError(403, 'Sign in with a class leader account to upload proof.')
+
+    const existing = await ClassUpload.findOne(key).lean()
+    const existingEmail = String(existing?.uploadedByEmail || '').trim()
+    const sameLeader =
+      existingEmail && existingEmail.toLowerCase() === accountEmail.toLowerCase()
+    if (existingEmail && !sameLeader) {
+      throw httpError(409, `This item was already handled by ${existingEmail}.`)
+    }
+    if (
+      existing &&
+      !existingEmail &&
+      (existing.photoUrl || (existing.photos || []).length > 0)
+    ) {
+      throw httpError(409, 'This item already has proof from another class leader.')
+    }
+
+    const ownerEmail = existingEmail || accountEmail
+    try {
+      await ClassUpload.findOneAndUpdate(
+        {
+          ...key,
+          $or: [
+            { uploadedByEmail: ownerEmail },
+            { uploadedByEmail: null },
+            { uploadedByEmail: '' },
+          ],
+        },
+        {
+          $set: {
+            uploadedBy: user.name || 'Class Leader',
+            uploadedByEmail: ownerEmail,
+          },
+          $setOnInsert: {
+            ...key,
+            date,
+            batchId: null,
+            title,
+            kind,
+            label,
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
+      ).lean()
+    } catch (error) {
+      if (error?.code === 11000) {
+        throw httpError(409, 'Another class leader has already started this upload.')
+      }
+      throw error
+    }
+    return { key, ownerEmail }
+  }
+
+  const releaseClassUploadClaim = (claim) =>
+    ClassUpload.updateOne(
+      {
+        ...claim.key,
+        uploadedByEmail: claim.ownerEmail,
+        photoUrl: null,
+        'photos.0': { $exists: false },
+      },
+      { $unset: { uploadedBy: 1, uploadedByEmail: 1 } }
+    )
+
   const classUploadRoute = ({ type, kind, folder, prefix, noun, audit }) =>
     api(async (req, res) => {
       const user = req.user || {}
@@ -2535,15 +2675,30 @@ export function buildRecordsRouter({
               : 'image/jpeg'
 
       const label = classLabelOf(user.grade, user.section)
-      const upload = await uploadImage(bytes, {
-        folder,
-        publicId: `${prefix}-${message._id}-${user.grade}-${user.section}`,
-        mime,
-        overwrite: true,
+      const proofId = message.announcementId || message._id
+      const claim = await claimClassUpload({
+        messageId: proofId,
+        date: message.date,
+        title: message.title,
+        kind,
+        user,
+        label,
       })
+      let upload
+      try {
+        upload = await uploadImage(bytes, {
+          folder,
+          publicId: `${prefix}-${proofId}-${user.grade}-${user.section}`,
+          mime,
+          overwrite: true,
+        })
+      } catch (error) {
+        await releaseClassUploadClaim(claim)
+        throw error
+      }
 
       const doc = await ClassUpload.findOneAndUpdate(
-        { messageId: message._id, grade: user.grade, section: user.section },
+        { ...claim.key, uploadedByEmail: claim.ownerEmail },
         {
           $set: {
             date: message.date,
@@ -2555,13 +2710,11 @@ export function buildRecordsRouter({
             photoPublicId: upload.publicId,
             bytes: upload.bytes,
             uploadedBy: user.name || 'Class Leader',
-            uploadedByEmail: user.email || null,
+            uploadedByEmail: claim.ownerEmail,
             uploadedAt: new Date(),
           },
           $setOnInsert: {
-            messageId: message._id,
-            grade: user.grade,
-            section: user.section,
+            ...claim.key,
           },
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -2575,6 +2728,7 @@ export function buildRecordsRouter({
           url: doc.photoUrl,
           at: istClock(doc.uploadedAt),
           by: doc.uploadedBy,
+          byEmail: doc.uploadedByEmail,
           date: doc.date,
           kind: doc.kind,
         },
@@ -2630,10 +2784,12 @@ export function buildRecordsRouter({
       if (incoming.length > 8) {
         throw httpError(400, `Add up to 8 ${noun}s at a time.`)
       }
+      const hasExistingProof = Boolean(existing?.photoUrl || (existing?.photos || []).length)
+      if (incoming.length === 0 && !hasExistingProof) {
+        throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+      }
 
-      const stamp = Date.now().toString(36)
-      const added = []
-      for (const [index, entry] of incoming.entries()) {
+      const prepared = incoming.map((entry) => {
         const match = String(entry || '').match(
           /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=]+)$/
         )
@@ -2651,25 +2807,44 @@ export function buildRecordsRouter({
               : match[1] === 'gif'
                 ? 'image/gif'
                 : 'image/jpeg'
+        return { bytes, mime }
+      })
 
-        const upload = await uploadImage(bytes, {
-          folder:
-            kind === 'screenshot'
-              ? 'daily-check/broadcast-proofs'
-              : 'daily-check/class-pictures',
-          publicId: `${kind === 'screenshot' ? 'broadcast' : 'ann'}-${announcement._id}-${user.grade}-${user.section}-${stamp}-${index}`,
-          mime,
-        })
-        added.push({
-          url: upload.url,
-          publicId: upload.publicId,
-          bytes: upload.bytes,
-          uploadedAt: new Date(),
-        })
-      }
+      const title =
+        announcement.title ||
+        announcement.caption ||
+        (kind === 'screenshot' ? 'Broadcast screenshot' : 'Announcement photo')
+      const claim = await claimClassUpload({
+        messageId: announcement._id,
+        date: istDateOf(announcement.createdAt),
+        title,
+        kind,
+        user,
+        label,
+      })
 
-      if (added.length === 0 && !existing) {
-        throw httpError(400, 'Choose a JPG, PNG, WEBP or GIF image to upload.')
+      const stamp = Date.now().toString(36)
+      const added = []
+      try {
+        for (const [index, entry] of prepared.entries()) {
+          const upload = await uploadImage(entry.bytes, {
+            folder:
+              kind === 'screenshot'
+                ? 'daily-check/broadcast-proofs'
+                : 'daily-check/class-pictures',
+            publicId: `${kind === 'screenshot' ? 'broadcast' : 'ann'}-${announcement._id}-${user.grade}-${user.section}-${stamp}-${index}`,
+            mime: entry.mime,
+          })
+          added.push({
+            url: upload.url,
+            publicId: upload.publicId,
+            bytes: upload.bytes,
+            uploadedAt: new Date(),
+          })
+        }
+      } catch (error) {
+        await releaseClassUploadClaim(claim)
+        throw error
       }
 
       // A photo uploaded before this class sent more than one lives only on the
@@ -2688,15 +2863,12 @@ export function buildRecordsRouter({
       const pushed = [...legacy, ...added]
 
       const doc = await ClassUpload.findOneAndUpdate(
-        { messageId: announcement._id, grade: user.grade, section: user.section },
+        { ...claim.key, uploadedByEmail: claim.ownerEmail },
         {
           $set: {
             date: istDateOf(announcement.createdAt),
             batchId: null,
-            title:
-              announcement.title ||
-              announcement.caption ||
-              (kind === 'screenshot' ? 'Broadcast screenshot' : 'Announcement photo'),
+            title,
             kind,
             label,
             note: text,
@@ -2709,14 +2881,12 @@ export function buildRecordsRouter({
                 }
               : null),
             uploadedBy: user.name || 'Class Leader',
-            uploadedByEmail: user.email || null,
+            uploadedByEmail: claim.ownerEmail,
             uploadedAt: new Date(),
           },
           ...(pushed.length ? { $push: { photos: { $each: pushed } } } : null),
           $setOnInsert: {
-            messageId: announcement._id,
-            grade: user.grade,
-            section: user.section,
+            ...claim.key,
           },
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -2742,6 +2912,7 @@ export function buildRecordsRouter({
           added: added.length,
           at: istClock(doc.uploadedAt),
           by: doc.uploadedBy,
+          byEmail: doc.uploadedByEmail,
           note: doc.note || '',
           date: doc.date,
         },
@@ -4234,6 +4405,9 @@ export function buildRecordsRouter({
       })
       if (!record) {
         throw httpError(404, 'That student is not on the approval list for this date.')
+      }
+      if (isNcReason(record.restrictionReason) && req.body?.ncReducedConfirmed !== true) {
+        throw httpError(400, 'Confirm that you have reduced the NC.')
       }
 
       const by = req.user?.name || req.user?.email || 'Disciplinary In-Charge'
