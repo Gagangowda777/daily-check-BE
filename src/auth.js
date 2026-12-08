@@ -169,10 +169,12 @@ export function authorize(req, res, next) {
   // The announcement screens on every dashboard share one photo board.
   const announcement = path === '/announcements' || path.startsWith('/announcements/')
 
-  // The super admin inbox shows the admin desk's read tracking for every
-  // broadcast and announcement, so it reads the same sources and sheet.
+  // The super admin inbox uses the admin desk's tracking sources and can
+  // compose leader updates and authorized exits.
   const superAdminTracking =
     role === 'superadmin' && (path === '/admin/tracking' || path === '/messages/sent')
+  const superAdminMessageCompose =
+    role === 'superadmin' && (path === '/messages' || path === '/filters')
 
   // Super admin manages the same routes as the transport desk. Only the
   // route-management reads and writes are opened here.
@@ -219,6 +221,7 @@ export function authorize(req, res, next) {
       (path.startsWith('/superadmin/') ||
         announcement ||
         superAdminTracking ||
+        superAdminMessageCompose ||
         superAdminTransport ||
         superAdminRoster ||
         reportRead)) ||

@@ -1400,7 +1400,7 @@ export function buildRecordsRouter({
         title: subject,
         type,
         target: targetLabel,
-        sender: 'Admin / Coordinator',
+        sender: INBOX_ROLE_LABEL[req.user?.role] || 'Admin / Coordinator',
         sentBy: req.user?.email || null,
         batchId: randomUUID(),
         body: text,
