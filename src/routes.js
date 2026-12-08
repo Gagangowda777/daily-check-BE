@@ -85,7 +85,10 @@ const INBOX_TARGETS = {
 }
 
 const classLabelOf = (grade, section) => `${grade === 'PU1' ? '11' : '12'}${section}`
-const isNcReason = (reason = '') => /(?:\bncs?\b|non[-\s]?compliance)/i.test(reason)
+const isNcReason = (reason = '') => {
+  const withoutNegatedNc = String(reason || '').replace(/\bnon[-\s]?ncs?\b/gi, '')
+  return /(?:\bncs?\b|non[-\s]?compliance)/i.test(withoutNegatedNc)
+}
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
